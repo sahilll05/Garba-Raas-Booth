@@ -4,13 +4,15 @@ import { useIdleReset } from '../lib/useIdleReset'
 
 export default function Landing({
   onStart,
-  onIdleReset,
+  onReset,
+  sessionCount,
 }: {
   onStart: () => void
-  onIdleReset?: () => void
+  onReset: () => void
+  sessionCount: number
 }) {
-  // Landing is the idle resting screen — reset after 3 minutes of no touch
-  useIdleReset(onIdleReset ?? (() => {}), 180_000, Boolean(onIdleReset))
+  // Landing is the idle resting screen — 3 minutes before soft reset
+  useIdleReset(onReset, { timeoutMs: 180_000, warnMs: 10_000 })
 
   return (
     <div className="min-h-screen relative overflow-hidden bg-gradient-to-b from-[#06110f] via-[#0a1f1b] to-[#13120a]">
@@ -21,11 +23,21 @@ export default function Landing({
       {/* header */}
       <header className="relative z-10 flex items-center justify-between px-6 md:px-12 pt-8">
         <div className="flex items-center gap-3">
-          <img src={BRAND.logoPath} alt={BRAND.name} className="h-10 md:h-14 w-auto drop-shadow-[0_2px_8px_rgba(0,0,0,0.5)]" />
+          <img
+            src={BRAND.logoPath}
+            alt={BRAND.name}
+            className="h-10 md:h-14 w-auto drop-shadow-[0_2px_8px_rgba(0,0,0,0.5)]"
+          />
           <span className="hidden sm:inline-block text-[10px] tracking-[0.2em] uppercase text-marigold-300/80 border border-marigold-400/30 rounded-full px-3 py-1">
             {BRAND.studioLabel}
           </span>
         </div>
+        {/* Session counter — tiny, for the operator's reference */}
+        {sessionCount > 0 && (
+          <span className="text-[10px] text-[#5c5648] select-none">
+            #{sessionCount}
+          </span>
+        )}
       </header>
 
       {/* hero */}
@@ -53,7 +65,7 @@ export default function Landing({
 
         <button
           onClick={onStart}
-          className="mt-8 rounded-full border border-marigold-400/60 text-marigold-200 px-7 py-3 text-sm tracking-wide hover:bg-marigold-400/10 transition-colors"
+          className="mt-8 rounded-full border border-marigold-400/60 text-marigold-200 px-7 py-3 text-sm tracking-wide hover:bg-marigold-400/10 transition-colors min-h-[48px]"
         >
           Begin Your Session →
         </button>
@@ -86,7 +98,7 @@ export default function Landing({
         </span>
         <span className="h-4 w-px bg-white/10 hidden sm:block" />
         <span className="flex items-center gap-2">
-          <Printer size={16} className="text-marigold-400" /> Instant PDF Download
+          <Printer size={16} className="text-marigold-400" /> Instant Print
         </span>
       </footer>
     </div>

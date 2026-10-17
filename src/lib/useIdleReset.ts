@@ -1,34 +1,77 @@
 /**
- * useIdleReset – triggers onReset after `timeoutMs` of user inactivity.
- * Resets on any pointermove, pointerdown, keydown, or touchstart event.
- * Does nothing when `enabled` is false.
+ * useIdleReset – triggers a warning after `timeoutMs` of user inactivity,
+ * then fires `onReset` after an additional `warnMs` (default 10 s) unless
+ * the user interacts.
+ *
+ * Does nothing when `enabled` is false (pass false during active capture sequences).
+ * Resets the timer on pointermove, pointerdown, keydown, or touchstart.
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-export function useIdleReset(onReset: () => void, timeoutMs = 90_000, enabled = true) {
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Keep a stable ref to avoid re-running the effect when onReset identity changes
+export interface IdleResetOptions {
+  timeoutMs?: number   // ms of inactivity before the "Still there?" warning (default 60_000)
+  warnMs?: number      // ms from warning to forced reset (default 10_000)
+  enabled?: boolean
+}
+
+/**
+ * Returns `warned` — true while the "Still there?" overlay should be shown.
+ * Dismisses automatically if the user interacts before warnMs elapses.
+ */
+export function useIdleReset(
+  onReset: () => void,
+  opts: IdleResetOptions = {}
+): { warned: boolean } {
+  const {
+    timeoutMs = 60_000,
+    warnMs = 10_000,
+    enabled = true,
+  } = opts
+
+  const [warned, setWarned] = useState(false)
+  const warnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onResetRef = useRef<() => void>(onReset)
 
-  useEffect(() => {
-    onResetRef.current = onReset
-  }, [onReset])
+  useEffect(() => { onResetRef.current = onReset }, [onReset])
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      // Clear everything when disabled (e.g. during capture sequence)
+      setWarned(false)
+      if (warnTimerRef.current) clearTimeout(warnTimerRef.current)
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+      return
+    }
 
-    function resetTimer() {
-      if (timerRef.current) clearTimeout(timerRef.current)
-      timerRef.current = setTimeout(() => onResetRef.current(), timeoutMs)
+    function clearTimers() {
+      if (warnTimerRef.current) clearTimeout(warnTimerRef.current)
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+    }
+
+    function startIdleTimer() {
+      clearTimers()
+      setWarned(false)
+
+      warnTimerRef.current = setTimeout(() => {
+        setWarned(true)
+        resetTimerRef.current = setTimeout(() => {
+          setWarned(false)
+          onResetRef.current()
+        }, warnMs)
+      }, timeoutMs)
     }
 
     const events = ['pointermove', 'pointerdown', 'keydown', 'touchstart'] as const
-    events.forEach((e) => window.addEventListener(e, resetTimer, { passive: true }))
-    resetTimer() // start immediately
+    events.forEach((e) => window.addEventListener(e, startIdleTimer, { passive: true }))
+    startIdleTimer() // arm immediately
 
     return () => {
-      events.forEach((e) => window.removeEventListener(e, resetTimer))
-      if (timerRef.current) clearTimeout(timerRef.current)
+      events.forEach((e) => window.removeEventListener(e, startIdleTimer))
+      clearTimers()
+      setWarned(false)
     }
-  }, [timeoutMs, enabled])
+  }, [timeoutMs, warnMs, enabled])
+
+  return { warned }
 }

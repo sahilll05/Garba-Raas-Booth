@@ -1,16 +1,89 @@
+/**
+ * compose.ts — canvas-based photo strip compositor.
+ *
+ * Key design decisions for kiosk performance:
+ * - Decoded HTMLImageElement objects are cached by src URL (module-level map).
+ *   A session can load 6 large JPEGs; without caching, filter changes re-decode all 6.
+ * - Logo is cached separately; loaded once per page load.
+ * - `composeStrip` accepts a `scale` option (0 < scale ≤ 1). The Editor passes
+ *   PREVIEW_SCALE (~0.4) for the live preview; the final high-res render uses scale=1.
+ * - Fonts are awaited via document.fonts.ready + document.fonts.load() before text
+ *   is drawn, so caption never falls back to a system font on first render.
+ * - Each call returns a new canvas dataURL. Callers own the cancel token.
+ */
+
 import type { TemplateDef } from '../config/templates'
 import type { FilterName } from '../types'
 import { BRAND } from '../config/brand'
 
+// ── Caches ──────────────────────────────────────────────────────────────────
+
+/** Image decode cache: src → HTMLImageElement */
+const imgCache = new Map<string, HTMLImageElement>()
+
+/** Logo image — loaded once */
+let logoCache: HTMLImageElement | null = null
+let logoLoadPromise: Promise<HTMLImageElement | null> | null = null
+
+export function clearImageCache() {
+  imgCache.clear()
+  logoCache = null
+  logoLoadPromise = null
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
+  const cached = imgCache.get(src)
+  if (cached) return Promise.resolve(cached)
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
-    img.onload = () => resolve(img)
+    img.onload = () => {
+      imgCache.set(src, img)
+      resolve(img)
+    }
     img.onerror = reject
     img.src = src
   })
 }
+
+function loadLogo(): Promise<HTMLImageElement | null> {
+  if (logoCache) return Promise.resolve(logoCache)
+  if (logoLoadPromise) return logoLoadPromise
+  logoLoadPromise = new Promise((resolve) => {
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      logoCache = img
+      resolve(img)
+    }
+    img.onerror = () => resolve(null) // logo optional
+    img.src = BRAND.logoPath
+  })
+  return logoLoadPromise
+}
+
+// ── Font loading ─────────────────────────────────────────────────────────────
+
+let fontsReady = false
+let fontsReadyPromise: Promise<void> | null = null
+
+async function ensureFontsLoaded(sizePx: number): Promise<void> {
+  if (fontsReady) return
+  if (!fontsReadyPromise) {
+    fontsReadyPromise = (async () => {
+      await document.fonts.ready
+      // Explicitly load the faces we draw on canvas
+      await Promise.all([
+        document.fonts.load(`${sizePx}px "Caveat"`),
+        document.fonts.load(`${Math.round(sizePx * 0.49)}px "Inter"`),
+      ])
+      fontsReady = true
+    })()
+  }
+  return fontsReadyPromise
+}
+
+// ── Filter application ───────────────────────────────────────────────────────
 
 function applyFilterToCtx(ctx: CanvasRenderingContext2D, filter: FilterName) {
   switch (filter) {
@@ -34,105 +107,65 @@ function applyFilterToCtx(ctx: CanvasRenderingContext2D, filter: FilterName) {
   }
 }
 
+// ── Cover-fit draw ───────────────────────────────────────────────────────────
+
 function drawCover(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
-  x: number,
-  y: number,
-  w: number,
-  h: number
+  x: number, y: number, w: number, h: number
 ) {
-  const imgRatio = img.width / img.height
+  const imgRatio = img.naturalWidth / img.naturalHeight
   const boxRatio = w / h
-  let sx = 0,
-    sy = 0,
-    sw = img.width,
-    sh = img.height
+  let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
   if (imgRatio > boxRatio) {
-    sw = img.height * boxRatio
-    sx = (img.width - sw) / 2
+    sw = img.naturalHeight * boxRatio
+    sx = (img.naturalWidth - sw) / 2
   } else {
-    sh = img.width / boxRatio
-    sy = (img.height - sh) / 2
+    sh = img.naturalWidth / boxRatio
+    sy = (img.naturalHeight - sh) / 2
   }
   ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h)
 }
 
-interface Cell {
-  x: number
-  y: number
-  w: number
-  h: number
-  rot?: number
-}
+// ── Cell layout ───────────────────────────────────────────────────────────────
 
-function getCells(template: TemplateDef): Cell[] {
-  const { width: W, height: H, layout, shots } = template
+interface Cell { x: number; y: number; w: number; h: number; rot?: number }
+
+function getCells(template: TemplateDef, W: number, H: number): Cell[] {
+  const { layout, shots } = template
   const pad = W * 0.045
   const cells: Cell[] = []
 
   if (layout === 'vertical-strip') {
-    const gap = W * 0.025
-    const cellW = W - pad * 2
-    const footer = H * 0.09
-    const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let i = 0; i < shots; i++) {
-      cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
-    }
+    const gap = W * 0.025; const footer = H * 0.09
+    const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
+    for (let i = 0; i < shots; i++) cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
   } else if (layout === 'strip-3') {
-    const gap = W * 0.03
-    const cellW = W - pad * 2
-    const footer = H * 0.12
-    const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let i = 0; i < shots; i++) {
-      cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
-    }
+    const gap = W * 0.03; const footer = H * 0.12
+    const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
+    for (let i = 0; i < shots; i++) cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
   } else if (layout === 'film-4') {
-    const gap = W * 0.02
-    const sprocket = W * 0.06
-    const cellW = W - pad * 2 - sprocket * 2
-    const footer = H * 0.08
+    const gap = W * 0.02; const sprocket = W * 0.06
+    const cellW = W - pad * 2 - sprocket * 2; const footer = H * 0.08
     const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let i = 0; i < shots; i++) {
-      cells.push({ x: pad + sprocket, y: pad + i * (cellH + gap), w: cellW, h: cellH })
-    }
+    for (let i = 0; i < shots; i++) cells.push({ x: pad + sprocket, y: pad + i * (cellH + gap), w: cellW, h: cellH })
   } else if (layout === 'postcard-2') {
-    const gap = W * 0.04
-    const cellW = W - pad * 2
-    const footer = H * 0.1
-    const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let i = 0; i < shots; i++) {
-      cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
-    }
+    const gap = W * 0.04; const footer = H * 0.1
+    const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
+    for (let i = 0; i < shots; i++) cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
   } else if (layout === 'dual-strip-3') {
-    // landscape: two side-by-side strips of same 3 shots mirrored
-    const stripW = (W - pad * 3) / 2
-    const gap = H * 0.03
-    const footer = H * 0.1
+    const stripW = (W - pad * 3) / 2; const gap = H * 0.03; const footer = H * 0.1
     const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let col = 0; col < 2; col++) {
-      for (let i = 0; i < shots; i++) {
+    for (let col = 0; col < 2; col++)
+      for (let i = 0; i < shots; i++)
         cells.push({ x: pad + col * (stripW + pad), y: pad + i * (cellH + gap), w: stripW, h: cellH })
-      }
-    }
   } else if (layout === 'grid-4') {
-    const gap = W * 0.03
-    const footer = H * 0.08
-    const cellW = (W - pad * 2 - gap) / 2
-    const cellH = (H - footer - pad * 2 - gap) / 2
-    const positions = [
-      [0, 0],
-      [1, 0],
-      [0, 1],
-      [1, 1],
-    ]
-    for (const [cx, cy] of positions) {
+    const gap = W * 0.03; const footer = H * 0.08
+    const cellW = (W - pad * 2 - gap) / 2; const cellH = (H - footer - pad * 2 - gap) / 2
+    for (const [cx, cy] of [[0,0],[1,0],[0,1],[1,1]])
       cells.push({ x: pad + cx * (cellW + gap), y: pad + cy * (cellH + gap), w: cellW, h: cellH })
-    }
   } else if (layout === 'collage-3') {
-    // one big top, two smaller bottom, slightly rotated like a collage
-    const gap = W * 0.03
-    const footer = H * 0.1
+    const gap = W * 0.03; const footer = H * 0.1
     const bigH = (H - footer - pad * 2 - gap) * 0.58
     const smallH = (H - footer - pad * 2 - gap) * 0.42
     const smallW = (W - pad * 2 - gap) / 2
@@ -144,37 +177,55 @@ function getCells(template: TemplateDef): Cell[] {
   return cells
 }
 
+// ── Public API ────────────────────────────────────────────────────────────────
+
+/** Scale to use for Editor preview renders (saves ~85% canvas memory vs full-res) */
+export const PREVIEW_SCALE = 0.38
+
 export async function composeStrip(opts: {
   template: TemplateDef
   photos: string[]
   filter: FilterName
   caption: string
+  /** 0 < scale ≤ 1. Default = 1 (full resolution). Use PREVIEW_SCALE for live preview. */
+  scale?: number
 }): Promise<string> {
-  const { template, photos, filter, caption } = opts
-  const { width: W, height: H } = template
+  const { template, photos, filter, caption, scale = 1 } = opts
+  const W = Math.round(template.width * scale)
+  const H = Math.round(template.height * scale)
+
+  // Preload all resources in parallel
+  const [images, logo] = await Promise.all([
+    Promise.all(photos.slice(0, template.shots).map(loadImage)),
+    loadLogo(),
+  ])
+
+  // Ensure canvas fonts are ready before drawing text
+  const captionSizePx = Math.round(W * 0.045)
+  await ensureFontsLoaded(captionSizePx)
 
   const canvas = document.createElement('canvas')
   canvas.width = W
   canvas.height = H
-  const ctx = canvas.getContext('2d')!
+  const ctx = canvas.getContext('2d', { alpha: false })!
 
   // paper background
   ctx.fillStyle = '#faf6ec'
   ctx.fillRect(0, 0, W, H)
 
-  const images = await Promise.all(photos.slice(0, template.shots).map(loadImage))
-  const cells = getCells(template)
+  const cells = getCells(template, W, H)
 
-  cells.forEach((cell, i) => {
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i]
     const img = images[i]
-    if (!img) return
+    if (!img) continue
     ctx.save()
     if (cell.rot) {
       ctx.translate(cell.x + cell.w / 2, cell.y + cell.h / 2)
       ctx.rotate(cell.rot)
       ctx.translate(-(cell.x + cell.w / 2), -(cell.y + cell.h / 2))
     }
-    // subtle shadow + border for each photo
+    // subtle shadow + border
     ctx.fillStyle = 'rgba(0,0,0,0.12)'
     ctx.fillRect(cell.x - 4, cell.y - 4, cell.w + 8, cell.h + 8)
     ctx.fillStyle = '#fff'
@@ -184,37 +235,35 @@ export async function composeStrip(opts: {
     drawCover(ctx, img, cell.x, cell.y, cell.w, cell.h)
     ctx.filter = 'none'
     ctx.restore()
-  })
+  }
 
   // caption footer
   if (caption) {
     ctx.fillStyle = '#5b4636'
-    ctx.font = `${Math.round(W * 0.045)}px Caveat, cursive`
+    ctx.font = `${captionSizePx}px "Caveat", cursive`
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     ctx.fillText(caption, W / 2, H - H * 0.045)
   }
 
   // brand footer label
+  const brandSizePx = Math.round(W * 0.022)
   ctx.fillStyle = '#8a7a63'
-  ctx.font = `${Math.round(W * 0.022)}px Inter, sans-serif`
+  ctx.font = `${brandSizePx}px "Inter", sans-serif`
   ctx.textAlign = 'center'
   ctx.fillText(BRAND.name.toUpperCase(), W / 2, H - H * 0.018)
 
-  // logo watermark, small, top-right corner
-  try {
-    const logo = await loadImage(BRAND.logoPath)
+  // logo watermark — top-right
+  if (logo) {
     const logoW = W * 0.16
-    const logoH = logoW * (logo.height / logo.width)
-    const marginX = W * 0.035
-    const marginY = H * 0.02
+    const logoH = logoW * (logo.naturalHeight / logo.naturalWidth)
     ctx.globalAlpha = 0.95
-    ctx.drawImage(logo, W - logoW - marginX, marginY, logoW, logoH)
+    ctx.drawImage(logo, W - logoW - W * 0.035, H * 0.02, logoW, logoH)
     ctx.globalAlpha = 1
-  } catch (e) {
-    // logo failed to load; continue without it
-    console.warn('logo watermark failed to load', e)
   }
 
-  return canvas.toDataURL('image/png', 1.0)
+  // Use JPEG for preview (smaller blob), PNG for full-res
+  return scale < 1
+    ? canvas.toDataURL('image/jpeg', 0.88)
+    : canvas.toDataURL('image/png', 1.0)
 }

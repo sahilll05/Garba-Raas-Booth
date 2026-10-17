@@ -3,16 +3,22 @@ import { ArrowLeft, Check, ArrowRight } from 'lucide-react'
 import { TEMPLATES, CATEGORIES } from '../config/templates'
 import type { TemplateDef } from '../config/templates'
 import TemplatePreview from './TemplatePreview'
+import { useIdleReset } from '../lib/useIdleReset'
 
 export default function Templates({
   onBack,
   onContinue,
+  onReset,
 }: {
   onBack: () => void
   onContinue: (template: TemplateDef) => void
+  onReset: () => void
 }) {
   const [category, setCategory] = useState<(typeof CATEGORIES)[number]>('All')
   const [selected, setSelected] = useState<TemplateDef | null>(null)
+
+  // 60 s idle on the template picker
+  useIdleReset(onReset, { timeoutMs: 60_000, warnMs: 10_000 })
 
   const visible = category === 'All' ? TEMPLATES : TEMPLATES.filter((t) => t.category === category)
 
@@ -20,7 +26,7 @@ export default function Templates({
     <div className="min-h-screen bg-gradient-to-b from-[#06110f] to-[#0a1510] text-[#f5efe3] px-6 md:px-12 py-8">
       <button
         onClick={onBack}
-        className="flex items-center gap-2 text-sm text-[#c9c0ab] hover:text-marigold-300 transition-colors mb-8"
+        className="flex items-center gap-2 text-sm text-[#c9c0ab] hover:text-marigold-300 transition-colors mb-8 min-h-[44px]"
       >
         <ArrowLeft size={16} /> Back
       </button>
@@ -36,7 +42,7 @@ export default function Templates({
           <button
             key={c}
             onClick={() => setCategory(c)}
-            className={`px-4 py-1.5 rounded-full text-sm transition-colors border ${
+            className={`px-4 py-2 min-h-[44px] rounded-full text-sm transition-colors border ${
               category === c
                 ? 'bg-marigold-500 text-[#2a1505] border-marigold-500 font-semibold'
                 : 'border-white/15 text-[#c9c0ab] hover:border-marigold-400/40'
@@ -77,12 +83,10 @@ export default function Templates({
         })}
       </div>
 
-      <div className="fixed bottom-0 left-0 right-0 bg-[#06110f]/95 backdrop-blur border-t border-white/10 px-6 py-4 flex items-center justify-between max-w-full">
+      <div className="fixed bottom-0 left-0 right-0 bg-[#06110f]/95 backdrop-blur border-t border-white/10 px-6 py-4 flex items-center justify-between">
         <p className="text-sm text-[#c9c0ab]">
           {selected ? (
-            <>
-              Selected: <span className="text-marigold-300 font-medium">{selected.name}</span> ({selected.shots} shots)
-            </>
+            <>Selected: <span className="text-marigold-300 font-medium">{selected.name}</span> ({selected.shots} shots)</>
           ) : (
             'Select a template to continue'
           )}
@@ -90,7 +94,7 @@ export default function Templates({
         <button
           disabled={!selected}
           onClick={() => selected && onContinue(selected)}
-          className="flex items-center gap-2 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-medium px-6 py-2.5 rounded-lg transition-colors hover:bg-[#a9313f]"
+          className="flex items-center gap-2 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-semibold px-6 min-h-[56px] rounded-lg transition-colors hover:bg-[#a9313f]"
         >
           Continue to Camera <ArrowRight size={16} />
         </button>

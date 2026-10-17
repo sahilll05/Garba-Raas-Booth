@@ -22,6 +22,8 @@ body,
 #root {
   margin: 0;
   min-height: 100%;
+  /* Prevent long-press context menu and iOS callout on kiosk */
+  -webkit-touch-callout: none;
 }
 
 body {
@@ -29,6 +31,21 @@ body {
   background: #050b0a;
   color: #f5efe3;
   -webkit-font-smoothing: antialiased;
+  /* Disable text selection globally for kiosk feel */
+  user-select: none;
+  -webkit-user-select: none;
+  /* Prevent double-tap zoom and pan on touch devices */
+  touch-action: manipulation;
+  /* Disable the browser context menu on long-press (Android Chrome) */
+  -webkit-context-menu: none;
+}
+
+/* Re-enable text selection only in inputs/textareas */
+input,
+textarea,
+[contenteditable] {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 @keyframes floaty {
@@ -58,7 +75,7 @@ body {
   animation: pulseRing 2.2s ease-out infinite;
 }
 
-/* Countdown flash */
+/* Countdown number flash animation */
 @keyframes countFlash {
   0% { opacity: 0; transform: scale(1.5); }
   30% { opacity: 1; transform: scale(1); }
@@ -68,6 +85,16 @@ body {
 
 .animate-count-flash {
   animation: countFlash 0.85s ease-out forwards;
+}
+
+/* "Still there?" idle warning pulse */
+@keyframes idlePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
+.animate-idle-pulse {
+  animation: idlePulse 1s ease-in-out infinite;
 }
 
 ::-webkit-scrollbar {

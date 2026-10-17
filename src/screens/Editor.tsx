@@ -1,11 +1,25 @@
+/**
+ * Editor — filter & caption selection with live scaled preview.
+ *
+ * Performance:
+ * - Preview renders use PREVIEW_SCALE (~38%) canvas — much cheaper than full 300 dpi.
+ * - Full 300 dpi render happens exactly once when the user taps "Continue".
+ * - Caption is debounced (400 ms) to prevent a re-render on every keystroke.
+ * - Stale renders are cancelled via a `cancelled` flag.
+ * - Image cache from compose.ts means decoded photo data is reused across renders.
+ *
+ * The `photos` prop contains ObjectURLs from CameraCapture.
+ */
+
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { ArrowLeft, RotateCcw } from 'lucide-react'
 import type { TemplateDef } from '../config/templates'
 import type { FilterName } from '../types'
-import { composeStrip } from '../lib/compose'
+import { composeStrip, PREVIEW_SCALE } from '../lib/compose'
+import { useIdleReset } from '../lib/useIdleReset'
 
 const FILTERS: FilterName[] = ['Normal', 'B&W', 'Retro', 'Warm', 'Cool', 'Vintage']
-const DEBOUNCE_MS = 400 // wait this long after last caption keystroke before re-render
+const DEBOUNCE_MS = 400
 
 export default function Editor({
   template,
@@ -13,20 +27,26 @@ export default function Editor({
   onBack,
   onRetake,
   onContinue,
+  onReset,
 }: {
   template: TemplateDef
   photos: string[]
   onBack: () => void
   onRetake: () => void
   onContinue: (finalDataUrl: string, filter: FilterName, caption: string) => void
+  onReset: () => void
 }) {
   const [filter, setFilter] = useState<FilterName>('Normal')
   const [caption, setCaption] = useState('Good Times Always')
   const [debouncedCaption, setDebouncedCaption] = useState('Good Times Always')
   const [preview, setPreview] = useState<string | null>(null)
   const [rendering, setRendering] = useState(false)
+  const [exporting, setExporting] = useState(false)
 
-  // Debounce caption so canvas doesn't re-render on every keystroke
+  // 60 s idle reset (user is still actively choosing — give a bit of time)
+  const { warned: idleWarned } = useIdleReset(onReset, { timeoutMs: 60_000, warnMs: 10_000 })
+
+  // ── Caption debounce ────────────────────────────────────────────────────
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const handleCaption = useCallback((value: string) => {
     setCaption(value)
@@ -34,37 +54,49 @@ export default function Editor({
     debounceRef.current = setTimeout(() => setDebouncedCaption(value), DEBOUNCE_MS)
   }, [])
 
-  // Compose whenever filter or debounced caption changes.
-  // rendering flag is set via a separate sync effect to avoid the
-  // "setState inside effect" lint pattern — we flip it on a leading microtask.
+  useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current) }, [])
+
+  // ── Live preview at reduced scale ───────────────────────────────────────
   useEffect(() => {
     let cancelled = false
-    // Signal "busy" synchronously before the async compose starts.
-    // Wrapping in queueMicrotask avoids calling setState during the render that
-    // caused this effect to run, satisfying the react(set-state-in-effect) rule.
-    queueMicrotask(() => {
-      if (!cancelled) setRendering(true)
-    })
-    composeStrip({ template, photos, filter, caption: debouncedCaption }).then((url) => {
-      if (!cancelled) {
-        setPreview(url)
-        setRendering(false)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
+    queueMicrotask(() => { if (!cancelled) setRendering(true) })
+    composeStrip({ template, photos, filter, caption: debouncedCaption, scale: PREVIEW_SCALE })
+      .then((url) => { if (!cancelled) { setPreview(url); setRendering(false) } })
+      .catch(() => { if (!cancelled) setRendering(false) })
+    return () => { cancelled = true }
   }, [template, photos, filter, debouncedCaption])
 
-  // Cleanup debounce timer on unmount
-  useEffect(() => () => {
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-  }, [])
+  // ── Full-res render on Continue ─────────────────────────────────────────
+  const handleContinue = useCallback(async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const fullRes = await composeStrip({ template, photos, filter, caption, scale: 1 })
+      onContinue(fullRes, filter, caption)
+    } finally {
+      setExporting(false)
+    }
+  }, [exporting, template, photos, filter, caption, onContinue])
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-[#06110f] to-[#0a1510] text-[#f5efe3]">
+    <div className="min-h-screen bg-gradient-to-b from-[#06110f] to-[#0a1510] text-[#f5efe3] relative">
+
+      {/* ── Idle "Still there?" overlay ──────────────────────────────────── */}
+      {idleWarned && (
+        <div className="absolute inset-0 z-50 bg-black/80 flex flex-col items-center justify-center gap-6">
+          <p className="text-3xl font-serif text-marigold-300 animate-idle-pulse">Still there?</p>
+          <p className="text-[#c9c0ab] text-sm">Session will reset in a few seconds…</p>
+          <button className="bg-marigold-500 text-[#2a1505] font-semibold px-10 py-4 rounded-full text-lg">
+            Yes, I'm here!
+          </button>
+        </div>
+      )}
+
       <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
-        <button onClick={onBack} className="flex items-center gap-2 text-sm text-[#c9c0ab] hover:text-marigold-300">
+        <button
+          onClick={onBack}
+          className="flex items-center gap-2 text-sm text-[#c9c0ab] hover:text-marigold-300 min-h-[44px]"
+        >
           <ArrowLeft size={16} /> Change Template
         </button>
         <span className="text-xs text-[#9c927b] uppercase tracking-wider">{template.name}</span>
@@ -79,7 +111,7 @@ export default function Editor({
                 src={preview}
                 alt="Strip preview"
                 className={`max-h-[70vh] rounded shadow-xl transition-opacity duration-200 ${
-                  rendering ? 'opacity-50' : 'opacity-100'
+                  rendering || exporting ? 'opacity-50' : 'opacity-100'
                 }`}
               />
             ) : (
@@ -102,7 +134,7 @@ export default function Editor({
               <button
                 key={f}
                 onClick={() => setFilter(f)}
-                className={`py-3 rounded-lg text-sm border transition-colors ${
+                className={`py-3 min-h-[48px] rounded-lg text-sm border transition-colors ${
                   filter === f
                     ? 'border-marigold-400 bg-marigold-400/10 text-marigold-200'
                     : 'border-white/10 text-[#c9c0ab] hover:border-white/25'
@@ -125,16 +157,17 @@ export default function Editor({
           <div className="flex gap-3">
             <button
               onClick={onRetake}
-              className="flex items-center gap-2 px-4 py-3 rounded-lg border border-white/15 text-sm text-[#c9c0ab] hover:border-marigold-400/40"
+              disabled={exporting}
+              className="flex items-center gap-2 px-4 min-h-[56px] rounded-lg border border-white/15 text-sm text-[#c9c0ab] hover:border-marigold-400/40 disabled:opacity-40"
             >
               <RotateCcw size={15} /> Retake
             </button>
             <button
-              disabled={!preview || rendering}
-              onClick={() => preview && onContinue(preview, filter, caption)}
-              className="flex-1 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-medium py-3 rounded-lg hover:bg-[#a9313f] transition-colors"
+              disabled={!preview || rendering || exporting}
+              onClick={handleContinue}
+              className="flex-1 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-semibold min-h-[56px] rounded-lg hover:bg-[#a9313f] transition-colors text-sm"
             >
-              {rendering ? 'Rendering…' : 'Continue to Download →'}
+              {exporting ? 'Preparing…' : rendering ? 'Rendering…' : 'Continue to Download →'}
             </button>
           </div>
         </div>
