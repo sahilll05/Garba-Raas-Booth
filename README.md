@@ -1,114 +1,98 @@
-# Garba Raas Photobooth
+# Garba Raas Photobooth — Operator Guide
 
-A browser-based photobooth app: live camera capture, countdown, template
-selection, filters, and a downloadable photo strip (PNG + PDF). Built as an
-original design for the Garba Raas event.
+Live Garba-event photo booth kiosk. Guests choose a template, take photos with a 3-2-1 countdown, edit filters/caption, then print or save.
 
-## Features implemented & tested
+---
 
-- Landing screen with start action
-- Template gallery, 7 layouts, category filters (All / Classic / Retro / Modern / Custom)
-  - 6 Photo Vertical Strip (6 shots)
-  - Classic 3-Photo Strip (3 shots)
-  - Film Frame 4-Strip (4 shots)
-  - Polaroid Postcard (2 shots)
-  - Dual Strip, 3 Shots (landscape, 6 total frames)
-  - 4 Shots Grid
-  - Studio Collage (3 shots, one large + two small)
-- Real camera access via `getUserMedia`, live preview, 3-second countdown,
-  actual frame capture (mirrored for a natural selfie view)
-- Retake last shot during a session
-- Camera permission-denied and no-camera states are handled with a message
-  instead of a blank screen
-- Camera track is stopped when leaving the camera screen
-- Darkroom editor: 6 color-grade presets (Normal, B&W, Retro, Warm, Cool,
-  Vintage) and an editable handwritten caption, with a live canvas preview
-- Final strip composed with HTML Canvas at 300 DPI (1200x1800px portrait,
-  1800x1200px for the landscape dual-strip layout)
-- Garba Raas logo watermark placed small in the top-right corner of every
-  generated strip (and the brand name in the footer caption)
-- Download as PNG and download as PDF (sized to the template's true 4x6"
-  at 300 DPI dimensions) both produce a real file, no placeholders
-- "Done - Next Guest" resets the whole session for the next person
-- No payment step and no QR code, downloads are free and local
-
-## Not included on purpose
-
-- Payment/checkout and physical printer integration: there is no payment
-  screen and nothing pretends to print
-- Email delivery of the strip: not requested; PDF/PNG download covers
-  taking it home digitally. Easy to add later if wanted.
-
-## Project structure
-
-```
-src/
-  config/
-    brand.ts        change the event name or colors here
-    templates.ts     template definitions: shots, paper size, layout
-  lib/
-    compose.ts       canvas compositing and logo watermark placement
-    exportPdf.ts      PNG and PDF export
-  screens/
-    Landing.tsx
-    Templates.tsx
-    TemplatePreview.tsx
-    CameraCapture.tsx
-    Editor.tsx
-    Final.tsx
-  App.tsx            screen routing and session state
-  types.ts
-public/
-  logo.png           Garba Raas logo, used in the UI and burned into prints
-```
-
-To rename the event or swap the logo later, edit `src/config/brand.ts` and
-replace `public/logo.png`, nothing else needs to change.
-
-## Run it locally
-
-Requires Node.js 18+.
+## Install & Dev Run
 
 ```bash
+cd garba-raas-booth
 npm install
-npm run dev
+npm run dev          # opens http://localhost:5173
 ```
 
-Open the printed local URL, typically http://localhost:5173. Allow camera
-access when prompted. For a touchscreen kiosk, open the same URL in kiosk or
-full-screen mode on the kiosk machine.
+---
 
-## Build for production
+## Connect the Phone as the Main Camera (Iriun Webcam over USB)
+
+The **main camera** is an Android phone running Iriun Webcam — it appears in Chrome as a normal webcam named **"Iriun Webcam"**.
+
+1. **On the phone:**
+   - Install [Iriun Webcam](https://iriun.com/) from the Play Store.
+   - In Android Settings → Developer Options → enable USB Debugging.
+   - Connect the phone to the laptop with a USB cable.
+   - When prompted for USB connection type, choose **File Transfer (MTP)**.
+   - Open the Iriun app on the phone. It should say *"USB connected"*.
+   - Keep the screen on (set screen timeout to Never or use a stand).
+   - Use **landscape** orientation for the widest field of view; mount it on a small stand facing the guests.
+
+2. **On the laptop:**
+   - Install [Iriun PC client](https://iriun.com/) (the Windows app). You only need to install it — the app launches automatically when the phone connects.
+   - Open Chrome. When the photobooth requests camera access, select **Iriun Webcam** from the browser's camera permission dialog.
+   - The app auto-selects Iriun if it sees the label. If not, use the camera picker dropdown in the capture screen.
+
+3. **Built-in webcam** is available as an automatic fallback if Iriun is disconnected.
+
+---
+
+## Run in Production (Kiosk Mode)
 
 ```bash
 npm run build
-npm run preview
+npm run preview -- --host 127.0.0.1 --port 4173
 ```
 
-The production files land in `dist/`.
+Then open Chrome in **kiosk + silent printing** mode:
 
-## Deploy to Vercel
-
-Easiest path, from the project folder:
-
-```bash
-npm install -g vercel
-vercel
-vercel --prod
+```
+chrome.exe --kiosk-printing --app=http://localhost:4173
 ```
 
-Vercel auto-detects this as a Vite project (build command `npm run build`,
-output directory `dist`), no extra configuration needed. Alternatively, push
-this folder to a GitHub repo and import it in the Vercel dashboard for
-git-based deploys.
+> Add `--kiosk` if you want full-screen with no browser chrome. Press **Alt+F4** to exit.
 
-Camera access requires HTTPS in production, which Vercel provides by
-default, so no extra setup is needed there.
+### Printer Setup
 
-## Notes on camera and filters
+| Setting | Value |
+|---|---|
+| Default printer | Your USB photo printer |
+| Paper size | Must match `PRINT` in `config/brand.ts` (default: **4 × 6 inches**) |
+| Margins | **None** |
+| Scale | **100 %** (do not fit to page) |
+| Color | Color |
 
-- Filters (B&W, Retro, Warm, Cool, Vintage) are applied with canvas filter
-  compositing at export time, not just a CSS preview, so what shows in the
-  editor is what ends up in the download.
-- If a guest's browser blocks camera access entirely, the camera screen
-  shows a clear message instead of a frozen or blank preview.
+Set the printer as the Windows default printer **before** launching Chrome.
+
+---
+
+## Changing the Paper Size
+
+1. **Global default** — edit `PRINT` in [`src/config/brand.ts`](src/config/brand.ts):
+   ```ts
+   export const PRINT = {
+     paperWidthIn: 4,   // inches
+     paperHeightIn: 6,  // inches
+   }
+   ```
+2. **Per-template override** — add `printWidthIn` / `printHeightIn` to any entry in [`src/config/templates.ts`](src/config/templates.ts). The *Dual Strip* template is already set to `6 × 4` (landscape).
+3. Rebuild (`npm run build`) after any change.
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| **Camera not listed** | Allow camera in Chrome ▸ Settings ▸ Privacy ▸ Camera; reload |
+| **Iriun shows black preview** | Ensure the Iriun PC app is installed and running; check USB is in MTP mode; re-plug the cable |
+| **Print dialog still appears** | Make sure Chrome was launched with `--kiosk-printing` |
+| **Strip is cut off at the edges** | In the print dialog: set Margins = None and Scale = 100% |
+| **Camera freezes / goes black** | Use the camera picker to switch away and back; hot-plug is detected automatically |
+| **Session stuck** | Idle watchdog resets after 60-90 s of inactivity; tap the screen to dismiss the "Still there?" warning |
+| **Wrong camera selected** | Tap the camera-picker dropdown in the capture screen; preference is saved per session |
+
+---
+
+## Session Counter
+
+A tiny `#N` counter in the top-right corner of the landing screen tracks total sessions (persisted in localStorage). Reset it by clearing site data in Chrome's Dev Tools if needed.

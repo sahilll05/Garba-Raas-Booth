@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import type { SessionState } from './types'
 import { TEMPLATES } from './config/templates'
 import type { TemplateDef } from './config/templates'
@@ -135,16 +135,18 @@ function AppInner({ sessionCount }: { sessionCount: number }) {
 export default function App() {
   const [key, setKey] = useState(0)
   // Session counter persisted in localStorage, shown on Landing
-  const sessionCountRef = useRef(loadSessionCount())
+  // Session count: lazy initializer reads localStorage once; handleReset bumps it.
+  const [sessionCount, setSessionCount] = useState<number>(() => loadSessionCount())
 
   const handleReset = useCallback(() => {
-    sessionCountRef.current = incrementSessionCount()
+    const next = incrementSessionCount()
+    setSessionCount(next)
     setKey((k) => k + 1)
   }, [])
 
   return (
     <ErrorBoundary onReset={handleReset}>
-      <AppInner key={key} sessionCount={sessionCountRef.current} />
+      <AppInner key={key} sessionCount={sessionCount} />
     </ErrorBoundary>
   )
 }

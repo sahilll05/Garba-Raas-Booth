@@ -37,10 +37,10 @@ export function useIdleReset(
 
   useEffect(() => {
     if (!enabled) {
-      // Clear everything when disabled (e.g. during capture sequence)
-      setWarned(false)
+      // Clear timers synchronously; defer setState to avoid set-state-in-effect lint
       if (warnTimerRef.current) clearTimeout(warnTimerRef.current)
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+      queueMicrotask(() => setWarned(false))
       return
     }
 
