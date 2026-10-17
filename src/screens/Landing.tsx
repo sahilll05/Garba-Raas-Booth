@@ -1,7 +1,17 @@
 import { Camera, Sparkles, Printer, Grid3x3 } from 'lucide-react'
 import { BRAND } from '../config/brand'
+import { useIdleReset } from '../lib/useIdleReset'
 
-export default function Landing({ onStart }: { onStart: () => void }) {
+export default function Landing({
+  onStart,
+  onIdleReset,
+}: {
+  onStart: () => void
+  onIdleReset?: () => void
+}) {
+  // Landing is the idle resting screen — reset after 3 minutes of no touch
+  useIdleReset(onIdleReset ?? (() => {}), 180_000, Boolean(onIdleReset))
+
   return (
     <div className="min-h-screen relative overflow-hidden bg-gradient-to-b from-[#06110f] via-[#0a1f1b] to-[#13120a]">
       {/* ambient glow */}

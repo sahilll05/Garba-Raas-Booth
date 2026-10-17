@@ -1,4 +1,13 @@
-@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,700;0,800;1,600&family=Caveat:wght@600;700&family=Inter:wght@400;500;600;700&display=swap');
+/* Offline-capable self-hosted fonts via @fontsource */
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/700.css';
+@import '@fontsource/caveat/600.css';
+@import '@fontsource/caveat/700.css';
+@import '@fontsource/playfair-display/500.css';
+@import '@fontsource/playfair-display/700.css';
+@import '@fontsource/playfair-display/800.css';
 
 @tailwind base;
 @tailwind components;
@@ -47,6 +56,18 @@ body {
 
 .animate-pulsering {
   animation: pulseRing 2.2s ease-out infinite;
+}
+
+/* Countdown flash */
+@keyframes countFlash {
+  0% { opacity: 0; transform: scale(1.5); }
+  30% { opacity: 1; transform: scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.animate-count-flash {
+  animation: countFlash 0.85s ease-out forwards;
 }
 
 ::-webkit-scrollbar {

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useCallback } from 'react'
 import type { SessionState } from './types'
 import { TEMPLATES } from './config/templates'
 import type { TemplateDef } from './config/templates'
@@ -7,6 +7,7 @@ import Templates from './screens/Templates'
 import CameraCapture from './screens/CameraCapture'
 import Editor from './screens/Editor'
 import Final from './screens/Final'
+import ErrorBoundary from './components/ErrorBoundary'
 
 const emptySession: SessionState = {
   screen: 'landing',
@@ -16,7 +17,7 @@ const emptySession: SessionState = {
   caption: 'Good Times Always',
 }
 
-function App() {
+function AppInner() {
   const [session, setSession] = useState<SessionState>(emptySession)
   const [finalImage, setFinalImage] = useState<string | null>(null)
 
@@ -24,9 +25,14 @@ function App() {
 
   const goto = (screen: SessionState['screen']) => setSession((s) => ({ ...s, screen }))
 
+  const resetSession = useCallback(() => {
+    setFinalImage(null)
+    setSession(emptySession)
+  }, [])
+
   switch (session.screen) {
     case 'landing':
-      return <Landing onStart={() => goto('templates')} />
+      return <Landing onStart={() => goto('templates')} onIdleReset={resetSession} />
 
     case 'templates':
       return (
@@ -77,10 +83,8 @@ function App() {
           template={template}
           finalImage={finalImage}
           onBackToEdit={() => goto('editor')}
-          onNewSession={() => {
-            setFinalImage(null)
-            setSession(emptySession)
-          }}
+          onNewSession={resetSession}
+          onIdleReset={resetSession}
         />
       )
 
@@ -89,4 +93,14 @@ function App() {
   }
 }
 
-export default App
+export default function App() {
+  const [key, setKey] = useState(0)
+  // When error boundary resets, bump key to remount AppInner cleanly
+  const handleErrorReset = useCallback(() => setKey((k) => k + 1), [])
+
+  return (
+    <ErrorBoundary onReset={handleErrorReset}>
+      <AppInner key={key} />
+    </ErrorBoundary>
+  )
+}

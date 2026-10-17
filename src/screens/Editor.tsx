@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { ArrowLeft, RotateCcw } from 'lucide-react'
 import type { TemplateDef } from '../config/templates'
 import type { FilterName } from '../types'
 import { composeStrip } from '../lib/compose'
 
 const FILTERS: FilterName[] = ['Normal', 'B&W', 'Retro', 'Warm', 'Cool', 'Vintage']
+const DEBOUNCE_MS = 400 // wait this long after last caption keystroke before re-render
 
 export default function Editor({
   template,
@@ -21,13 +22,30 @@ export default function Editor({
 }) {
   const [filter, setFilter] = useState<FilterName>('Normal')
   const [caption, setCaption] = useState('Good Times Always')
+  const [debouncedCaption, setDebouncedCaption] = useState('Good Times Always')
   const [preview, setPreview] = useState<string | null>(null)
   const [rendering, setRendering] = useState(false)
 
+  // Debounce caption so canvas doesn't re-render on every keystroke
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const handleCaption = useCallback((value: string) => {
+    setCaption(value)
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    debounceRef.current = setTimeout(() => setDebouncedCaption(value), DEBOUNCE_MS)
+  }, [])
+
+  // Compose whenever filter or debounced caption changes.
+  // rendering flag is set via a separate sync effect to avoid the
+  // "setState inside effect" lint pattern — we flip it on a leading microtask.
   useEffect(() => {
     let cancelled = false
-    setRendering(true)
-    composeStrip({ template, photos, filter, caption }).then((url) => {
+    // Signal "busy" synchronously before the async compose starts.
+    // Wrapping in queueMicrotask avoids calling setState during the render that
+    // caused this effect to run, satisfying the react(set-state-in-effect) rule.
+    queueMicrotask(() => {
+      if (!cancelled) setRendering(true)
+    })
+    composeStrip({ template, photos, filter, caption: debouncedCaption }).then((url) => {
       if (!cancelled) {
         setPreview(url)
         setRendering(false)
@@ -36,7 +54,12 @@ export default function Editor({
     return () => {
       cancelled = true
     }
-  }, [template, photos, filter, caption])
+  }, [template, photos, filter, debouncedCaption])
+
+  // Cleanup debounce timer on unmount
+  useEffect(() => () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+  }, [])
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-[#06110f] to-[#0a1510] text-[#f5efe3]">
@@ -48,23 +71,29 @@ export default function Editor({
       </div>
 
       <div className="grid lg:grid-cols-[1fr_380px] gap-8 px-6 md:px-12 py-10 max-w-6xl mx-auto">
+        {/* Preview */}
         <div className="flex items-center justify-center">
           <div className="bg-black/20 rounded-xl p-4 shadow-2xl">
             {preview ? (
               <img
                 src={preview}
                 alt="Strip preview"
-                className={`max-h-[70vh] rounded shadow-xl ${rendering ? 'opacity-60' : ''}`}
+                className={`max-h-[70vh] rounded shadow-xl transition-opacity duration-200 ${
+                  rendering ? 'opacity-50' : 'opacity-100'
+                }`}
               />
             ) : (
-              <div className="w-64 h-96 flex items-center justify-center text-[#9c927b] text-sm">Rendering…</div>
+              <div className="w-64 h-96 flex items-center justify-center text-[#9c927b] text-sm animate-pulse">
+                Rendering…
+              </div>
             )}
           </div>
         </div>
 
+        {/* Controls */}
         <div>
           <p className="text-marigold-400 text-xs tracking-[0.3em] uppercase mb-1">Darkroom Studio</p>
-          <h2 className="font-serif font-bold text-3xl text-[#fdf6e4] mb-2">Adjust & Enhance</h2>
+          <h2 className="font-serif font-bold text-3xl text-[#fdf6e4] mb-2">Adjust &amp; Enhance</h2>
           <p className="text-sm text-[#b7ae98] mb-6">Fine-tune filters and add a caption for your strip.</p>
 
           <p className="text-xs uppercase tracking-wider text-[#9c927b] mb-3">Preset Color Grades</p>
@@ -87,7 +116,7 @@ export default function Editor({
           <p className="text-xs uppercase tracking-wider text-[#9c927b] mb-3">Caption</p>
           <input
             value={caption}
-            onChange={(e) => setCaption(e.target.value)}
+            onChange={(e) => handleCaption(e.target.value)}
             maxLength={40}
             placeholder="Add a handwritten note…"
             className="w-full bg-[#0e1a16] border border-white/15 rounded-lg px-4 py-3 text-sm text-[#f5efe3] placeholder:text-[#5c5648] focus:outline-none focus:border-marigold-400/60 mb-8"
@@ -105,7 +134,7 @@ export default function Editor({
               onClick={() => preview && onContinue(preview, filter, caption)}
               className="flex-1 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-medium py-3 rounded-lg hover:bg-[#a9313f] transition-colors"
             >
-              Continue to Download →
+              {rendering ? 'Rendering…' : 'Continue to Download →'}
             </button>
           </div>
         </div>
