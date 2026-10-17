@@ -15,6 +15,7 @@
 import type { TemplateDef } from '../config/templates'
 import { TEMPLATES } from '../config/templates'
 import type { FilterName } from '../types'
+import { BRAND } from '../config/brand'
 
 // ── Caches ──────────────────────────────────────────────────────────────────
 
@@ -73,7 +74,7 @@ function loadLogo(): Promise<HTMLImageElement | null> {
       // Missing logo is non-fatal: compose without it
       resolve(null)
     }
-    img.src = '/logo.svg'
+    img.src = BRAND.logoPath || '/logo.png'
   })
 
   return logoLoadPromise
@@ -421,16 +422,18 @@ export async function composeStrip(opts: {
     ctx.fillText(caption, W / 2, footerMidY)
   }
 
-  // logo watermark — top-right
+  // logo watermark — top-right on every template
   if (logo) {
-    const logoW = W * 0.16
+    const isDual = template.layout === 'dual-strip-3'
+    const logoW = isDual ? W * 0.15 : W * 0.17
     const logoH = logoW * (logo.naturalHeight / logo.naturalWidth)
-    ctx.globalAlpha = 0.95
-    const logoY = template.layout === 'dual-strip-3'
+    const logoY = isDual
       ? Math.max(0, (H * DUAL3_TOP_BAND_FRAC - logoH) / 2)
       : H * 0.02
+    ctx.save()
+    ctx.globalAlpha = 0.98
     ctx.drawImage(logo, W - logoW - W * 0.035, logoY, logoW, logoH)
-    ctx.globalAlpha = 1
+    ctx.restore()
   }
 
   // Use JPEG for preview (smaller blob), PNG for full-res
