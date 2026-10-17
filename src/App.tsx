@@ -23,6 +23,7 @@ function incrementSessionCount(): number {
   return next
 }
 
+// Photos are data URLs (strings) — no ObjectURLs, no revocation needed.
 const emptySession: SessionState = {
   screen: 'landing',
   templateId: null,
@@ -33,8 +34,10 @@ const emptySession: SessionState = {
 
 function AppInner({ sessionCount }: { sessionCount: number }) {
   const [session, setSession] = useState<SessionState>(emptySession)
-  // Full-res final image (the one used for print/PDF) — computed once in Editor
+  // Full-res PNG data URL — computed once in Editor on "Continue"
   const [finalImage, setFinalImage] = useState<string | null>(null)
+  // PDF Blob — built once in Editor alongside finalImage
+  const [pdfBlob, setPdfBlob] = useState<Blob | null>(null)
 
   const template: TemplateDef | undefined = TEMPLATES.find((t) => t.id === session.templateId)
   const hasPhotos = session.photos.length > 0
@@ -42,25 +45,25 @@ function AppInner({ sessionCount }: { sessionCount: number }) {
   const goto = (screen: SessionState['screen']) => setSession((s) => ({ ...s, screen }))
 
   const resetSession = useCallback(() => {
-    // Clear the compose image cache between guests to avoid stale memory
-    clearImageCache()
-    setFinalImage(null)
+    // Data URLs are plain strings; just clearing state is enough — no revocation.
     setSession(emptySession)
+    setFinalImage(null)
+    setPdfBlob(null)
+    clearImageCache()
   }, [])
 
-  // ── beforeunload guard: warn if photos exist ──────────────────────────────
+  // ── beforeunload guard ──────────────────────────────────────────────────
   useEffect(() => {
     if (!hasPhotos) return
     const handler = (e: BeforeUnloadEvent) => {
       e.preventDefault()
-      // Modern browsers show their own generic message; this sets the return value
       e.returnValue = 'You have unsaved photos. Are you sure you want to leave?'
     }
     window.addEventListener('beforeunload', handler)
     return () => window.removeEventListener('beforeunload', handler)
   }, [hasPhotos])
 
-  // ── Context-menu / right-click disable for kiosk ─────────────────────────
+  // ── Context-menu disable for kiosk ──────────────────────────────────────
   useEffect(() => {
     const prevent = (e: Event) => e.preventDefault()
     window.addEventListener('contextmenu', prevent)
@@ -105,10 +108,19 @@ function AppInner({ sessionCount }: { sessionCount: number }) {
         <Editor
           template={template}
           photos={session.photos}
-          onBack={() => goto('templates')}
-          onRetake={() => setSession((s) => ({ ...s, photos: [], screen: 'camera' }))}
-          onContinue={(dataUrl, filter, caption) => {
+          onBack={() => {
+            // Back to template picker — discard photos (they're data URLs, just drop refs)
+            setSession((s) => ({ ...s, photos: [], screen: 'templates' }))
+            clearImageCache()
+          }}
+          onRetake={() => {
+            // Back to camera — discard photos
+            setSession((s) => ({ ...s, photos: [], screen: 'camera' }))
+            clearImageCache()
+          }}
+          onContinue={(dataUrl, blob, filter, caption) => {
             setFinalImage(dataUrl)
+            setPdfBlob(blob)
             setSession((s) => ({ ...s, filter, caption, screen: 'final' }))
           }}
           onReset={resetSession}
@@ -121,6 +133,8 @@ function AppInner({ sessionCount }: { sessionCount: number }) {
         <Final
           template={template}
           finalImage={finalImage}
+          pdfBlob={pdfBlob}
+          sessionCount={sessionCount}
           onBackToEdit={() => goto('editor')}
           onNewSession={resetSession}
           onReset={resetSession}
@@ -134,8 +148,6 @@ function AppInner({ sessionCount }: { sessionCount: number }) {
 
 export default function App() {
   const [key, setKey] = useState(0)
-  // Session counter persisted in localStorage, shown on Landing
-  // Session count: lazy initializer reads localStorage once; handleReset bumps it.
   const [sessionCount, setSessionCount] = useState<number>(() => loadSessionCount())
 
   const handleReset = useCallback(() => {

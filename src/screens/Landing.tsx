@@ -1,6 +1,14 @@
-import { Camera, Sparkles, Printer, Grid3x3 } from 'lucide-react'
+import { Camera, Sparkles, Printer, Grid3x3, FolderOpen } from 'lucide-react'
 import { BRAND } from '../config/brand'
 import { useIdleReset } from '../lib/useIdleReset'
+import { useEffect, useState } from 'react'
+import {
+  isFsaSupported,
+  checkSaveFolderStatus,
+  chooseSaveFolder,
+  reallowSaveFolder,
+  getSaveFolderName,
+} from '../lib/saveFolder'
 
 export default function Landing({
   onStart,
@@ -11,8 +19,42 @@ export default function Landing({
   onReset: () => void
   sessionCount: number
 }) {
-  // Landing is the idle resting screen — 3 minutes before soft reset
+  // 3 minutes idle on Landing before soft reset
   useIdleReset(onReset, { timeoutMs: 180_000, warnMs: 10_000 })
+
+  const [folderStatus, setFolderStatus] = useState<'none' | 'needs-reallow' | 'ready' | 'checking'>('checking')
+  const [folderName, setFolderName] = useState<string | null>(null)
+  const [folderBusy, setFolderBusy] = useState(false)
+
+  useEffect(() => {
+    if (!isFsaSupported()) { queueMicrotask(() => setFolderStatus('none')); return }
+    checkSaveFolderStatus().then((s) => {
+      setFolderStatus(s)
+      if (s === 'ready') {
+        getSaveFolderName().then((n) => setFolderName(n))
+      }
+    })
+  }, [])
+
+  const handleChooseFolder = async () => {
+    if (folderBusy) return
+    setFolderBusy(true)
+    try {
+      if (folderStatus === 'needs-reallow') {
+        const ok = await reallowSaveFolder()
+        if (ok) {
+          setFolderStatus('ready')
+          const n = await getSaveFolderName()
+          setFolderName(n)
+        }
+      } else {
+        const name = await chooseSaveFolder()
+        if (name) { setFolderStatus('ready'); setFolderName(name) }
+      }
+    } finally {
+      setFolderBusy(false)
+    }
+  }
 
   return (
     <div className="min-h-screen relative overflow-hidden bg-gradient-to-b from-[#06110f] via-[#0a1f1b] to-[#13120a]">
@@ -32,12 +74,40 @@ export default function Landing({
             {BRAND.studioLabel}
           </span>
         </div>
-        {/* Session counter — tiny, for the operator's reference */}
-        {sessionCount > 0 && (
-          <span className="text-[10px] text-[#5c5648] select-none">
-            #{sessionCount}
-          </span>
-        )}
+
+        {/* Operator corner: session count + save folder */}
+        <div className="flex items-center gap-3">
+          {sessionCount > 0 && (
+            <span className="text-[10px] text-[#5c5648] select-none">#{sessionCount}</span>
+          )}
+          {isFsaSupported() && folderStatus !== 'checking' && (
+            <button
+              onClick={handleChooseFolder}
+              disabled={folderBusy}
+              title={
+                folderStatus === 'ready'
+                  ? `PDFs saving to: ${folderName ?? 'folder'}`
+                  : folderStatus === 'needs-reallow'
+                  ? 'Re-allow access to save folder'
+                  : 'Choose folder to auto-save PDFs'
+              }
+              className={`flex items-center gap-1.5 text-[10px] rounded-full px-2.5 min-h-[44px] border transition-colors ${
+                folderStatus === 'ready'
+                  ? 'border-teal-500/40 text-teal-400 bg-teal-400/5'
+                  : folderStatus === 'needs-reallow'
+                  ? 'border-yellow-500/40 text-yellow-400 bg-yellow-400/5'
+                  : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
+              }`}
+            >
+              <FolderOpen size={12} />
+              {folderStatus === 'ready'
+                ? folderName ?? 'Folder set'
+                : folderStatus === 'needs-reallow'
+                ? 'Re-allow save folder'
+                : 'Choose save folder'}
+            </button>
+          )}
+        </div>
       </header>
 
       {/* hero */}
@@ -74,14 +144,14 @@ export default function Landing({
       {/* floating polaroids */}
       <div
         className="hidden lg:block absolute left-10 top-[30%] w-44 bg-[#f6f1e4] p-3 pb-8 rounded-sm shadow-2xl animate-floaty"
-        style={{ ['--rot' as any]: '-9deg' }}
+        style={{ ['--rot' as string]: '-9deg' }}
       >
         <div className="aspect-[4/5] bg-gradient-to-br from-teal-700 to-teal-900 rounded-sm" />
         <p className="font-hand text-center text-[#5b4636] mt-2 text-lg">dance till dawn ✦</p>
       </div>
       <div
         className="hidden lg:block absolute right-10 top-[22%] w-44 bg-[#f6f1e4] p-3 pb-8 rounded-sm shadow-2xl animate-floaty"
-        style={{ ['--rot' as any]: '7deg', animationDelay: '1.2s' }}
+        style={{ ['--rot' as string]: '7deg', animationDelay: '1.2s' }}
       >
         <div className="aspect-[4/5] bg-gradient-to-br from-[#8a1f2b] to-[#4a0f17] rounded-sm" />
         <p className="font-hand text-center text-[#5b4636] mt-2 text-lg">good vibes only</p>
@@ -89,17 +159,11 @@ export default function Landing({
 
       {/* footer */}
       <footer className="relative z-10 border-t border-white/10 px-6 md:px-12 py-5 flex flex-wrap items-center justify-center gap-x-10 gap-y-3 text-[#b7ae98] text-xs md:text-sm">
-        <span className="flex items-center gap-2">
-          <Camera size={16} className="text-marigold-400" /> Live HD Camera
-        </span>
+        <span className="flex items-center gap-2"><Camera size={16} className="text-marigold-400" /> Live HD Camera</span>
         <span className="h-4 w-px bg-white/10 hidden sm:block" />
-        <span className="flex items-center gap-2">
-          <Grid3x3 size={16} className="text-marigold-400" /> 7 Fun Templates
-        </span>
+        <span className="flex items-center gap-2"><Grid3x3 size={16} className="text-marigold-400" /> 7 Fun Templates</span>
         <span className="h-4 w-px bg-white/10 hidden sm:block" />
-        <span className="flex items-center gap-2">
-          <Printer size={16} className="text-marigold-400" /> Instant Print
-        </span>
+        <span className="flex items-center gap-2"><Printer size={16} className="text-marigold-400" /> Instant Print</span>
       </footer>
     </div>
   )

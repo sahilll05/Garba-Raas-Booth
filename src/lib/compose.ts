@@ -6,7 +6,7 @@
  *   A session can load 6 large JPEGs; without caching, filter changes re-decode all 6.
  * - Logo is cached separately; loaded once per page load.
  * - `composeStrip` accepts a `scale` option (0 < scale ≤ 1). The Editor passes
- *   PREVIEW_SCALE (~0.4) for the live preview; the final high-res render uses scale=1.
+ *   PREVIEW_SCALE (~0.38) for the live preview; the final high-res render uses scale=1.
  * - Fonts are awaited via document.fonts.ready + document.fonts.load() before text
  *   is drawn, so caption never falls back to a system font on first render.
  * - Each call returns a new canvas dataURL. Callers own the cancel token.
@@ -31,17 +31,45 @@ export function clearImageCache() {
   logoLoadPromise = null
 }
 
-function loadImage(src: string): Promise<HTMLImageElement> {
+/**
+ * Load an image from a src string.
+ *
+ * crossOrigin is only set for http/https URLs; blob: and data: URLs are
+ * same-origin and setting crossOrigin on them triggers an unnecessary CORS
+ * preflight (for blob:) or is simply ignored (for data:) but can cause
+ * failures in some browsers.
+ */
+function loadImage(src: string, timeoutMs = 15_000): Promise<HTMLImageElement> {
   const cached = imgCache.get(src)
   if (cached) return Promise.resolve(cached)
   return new Promise((resolve, reject) => {
+    let settled = false
     const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.onload = () => {
-      imgCache.set(src, img)
-      resolve(img)
+
+    // Only set crossOrigin for remote URLs; data: and blob: are same-origin
+    if (src.startsWith('http://') || src.startsWith('https://')) {
+      img.crossOrigin = 'anonymous'
     }
-    img.onerror = reject
+
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; reject(new Error(`Image load timed out: ${src.slice(0, 60)}`)) }
+    }, timeoutMs)
+
+    img.onload = () => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        imgCache.set(src, img)
+        resolve(img)
+      }
+    }
+    img.onerror = () => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(new Error(`Failed to load image: ${src.slice(0, 60)}`))
+      }
+    }
     img.src = src
   })
 }
@@ -76,6 +104,7 @@ async function ensureFontsLoaded(sizePx: number): Promise<void> {
       await Promise.all([
         document.fonts.load(`${sizePx}px "Caveat"`),
         document.fonts.load(`${Math.round(sizePx * 0.49)}px "Inter"`),
+        document.fonts.load(`${sizePx}px "Playfair Display"`),
       ])
       fontsReady = true
     })()
@@ -196,7 +225,7 @@ export async function composeStrip(opts: {
 
   // Preload all resources in parallel
   const [images, logo] = await Promise.all([
-    Promise.all(photos.slice(0, template.shots).map(loadImage)),
+    Promise.all(photos.slice(0, template.shots).map((src) => loadImage(src))),
     loadLogo(),
   ])
 

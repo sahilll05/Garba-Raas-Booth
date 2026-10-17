@@ -1,19 +1,28 @@
 /**
  * CameraCapture — live camera + auto-sequence capture screen.
  *
- * Memory model: captures are stored as ObjectURLs (Blob), not base64 strings.
- *   canvas.toBlob(JPEG 0.92) → URL.createObjectURL → stored in shotsRef
- *   All ObjectURLs are revoked on retake, retake-all, unmount, and session reset.
+ * Photo storage: canvas.toDataURL('image/jpeg', 0.92) — permanent JS strings,
+ * no blob URLs, no revocation, no CORS issues in compose.ts.
  *
- * Camera selection priority: Iriun Webcam → last-used deviceId → first camera.
- * Mirror is persisted per deviceId; default: Iriun = not mirrored, built-in = mirrored.
+ * Layout: h-[100dvh] flex-col so the whole screen fills the viewport with
+ * NO scroll. The bottom control bar is always visible.
  *
- * StrictMode safety: mount effect uses a `cancelled` flag; stream is stopped before
- * starting a new one; no overlapping countdowns (phaseRef guard).
+ * Rotation: 0/90/180/270 deg, persisted per deviceId. Applies both to the
+ * live CSS preview and to the canvas capture (canvas is rotated before crop).
+ *
+ * Auto mode: ON by default, persisted in localStorage.
+ *
+ * Camera priority: Iriun Webcam (label /iriun/i) → saved deviceId → first.
+ *
+ * Race guard: a request counter ensures that if the user switches cameras
+ * rapidly, only the most recent openCamera() call wins.
  */
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Camera, RotateCcw, ArrowLeft, ChevronDown, Zap, FlipHorizontal, Trash2, Wifi } from 'lucide-react'
+import {
+  Camera, RotateCcw, ArrowLeft, ChevronDown, Zap, FlipHorizontal,
+  Trash2, Wifi, RotateCw,
+} from 'lucide-react'
 import type { TemplateDef } from '../config/templates'
 import {
   listCameras,
@@ -28,22 +37,41 @@ import { useIdleReset } from '../lib/useIdleReset'
 
 type Phase = 'requesting' | 'live' | 'counting' | 'denied' | 'unavailable'
 
-// ── Web Audio beeps ──────────────────────────────────────────────────────────
+const ROTATION_VALUES = [0, 90, 180, 270] as const
+type RotationDeg = (typeof ROTATION_VALUES)[number]
 
-function beep(ctx: AudioContext, freq = 880, durationMs = 120, volume = 0.25) {
+const AUTO_KEY = 'garba_auto_mode'
+const ROTATE_KEY_PREFIX = 'garba_rotate_'
+
+function loadAutoMode(): boolean {
+  try { return localStorage.getItem(AUTO_KEY) !== '0' } catch { return true }
+}
+function saveAutoMode(v: boolean) {
+  try { localStorage.setItem(AUTO_KEY, v ? '1' : '0') } catch { /* blocked */ }
+}
+function loadRotation(deviceId: string): RotationDeg {
+  try {
+    const v = parseInt(localStorage.getItem(ROTATE_KEY_PREFIX + deviceId) ?? '0', 10)
+    return (ROTATION_VALUES as readonly number[]).includes(v) ? v as RotationDeg : 0
+  } catch { return 0 }
+}
+function saveRotation(deviceId: string, deg: RotationDeg) {
+  try { localStorage.setItem(ROTATE_KEY_PREFIX + deviceId, String(deg)) } catch { /* blocked */ }
+}
+
+// ── Web Audio ────────────────────────────────────────────────────────────────
+
+function beep(ctx: AudioContext, freq = 880, ms = 120, vol = 0.25) {
   try {
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
-    osc.connect(gain)
-    gain.connect(ctx.destination)
+    osc.connect(gain); gain.connect(ctx.destination)
     osc.frequency.value = freq
-    gain.gain.setValueAtTime(volume, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + durationMs / 1000)
-    osc.start(ctx.currentTime)
-    osc.stop(ctx.currentTime + durationMs / 1000)
-  } catch { /* AudioContext not available */ }
+    gain.gain.setValueAtTime(vol, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + ms / 1000)
+    osc.start(ctx.currentTime); osc.stop(ctx.currentTime + ms / 1000)
+  } catch { /* no audio ctx */ }
 }
-
 function shutterBeep(ctx: AudioContext) {
   beep(ctx, 1200, 80, 0.3)
   setTimeout(() => beep(ctx, 900, 60, 0.2), 90)
@@ -66,321 +94,341 @@ export default function CameraCapture({
   const streamRef = useRef<MediaStream | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
   const countIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sequenceRunningRef = useRef(false)
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Race-guard counter: incremented on every startStream call; only the winner applies
+  const streamRequestCounterRef = useRef(0)
 
-  // Stable callbacks via refs
   const onDoneRef = useRef(onDone)
   const onResetRef = useRef(onReset)
 
   const [phase, setPhase] = useState<Phase>('requesting')
   const [count, setCount] = useState<number | null>(null)
-  const [shots, setShots] = useState<string[]>([])   // ObjectURL[]
+  const [shots, setShots] = useState<string[]>([])   // data URLs
   const [errorMsg, setErrorMsg] = useState('')
   const [cameras, setCameras] = useState<CameraDevice[]>([])
   const [activeCamId, setActiveCamId] = useState<string | null>(null)
   const [activeCamLabel, setActiveCamLabel] = useState('')
   const [showCamMenu, setShowCamMenu] = useState(false)
-  const [autoMode, setAutoMode] = useState(false)
+  const [autoMode, setAutoMode] = useState<boolean>(loadAutoMode)
   const [mirrored, setMirrored] = useState(true)
+  const [rotation, setRotation] = useState<RotationDeg>(0)
   const [toast, setToast] = useState('')
 
-  // Stable refs for use in async callbacks
   const shotsRef = useRef<string[]>([])
-  const autoModeRef = useRef(false)
+  const autoModeRef = useRef<boolean>(loadAutoMode())
   const phaseRef = useRef<Phase>('requesting')
   const mirrorRef = useRef(true)
+  const rotationRef = useRef<RotationDeg>(0)
   const activeCamIdRef = useRef<string | null>(null)
 
-  // Sync refs via effects
   useEffect(() => { onDoneRef.current = onDone }, [onDone])
   useEffect(() => { onResetRef.current = onReset }, [onReset])
   useEffect(() => { autoModeRef.current = autoMode }, [autoMode])
   useEffect(() => { phaseRef.current = phase }, [phase])
   useEffect(() => { mirrorRef.current = mirrored }, [mirrored])
+  useEffect(() => { rotationRef.current = rotation }, [rotation])
 
-  // ── Idle reset (60 s, disabled during counting) ──────────────────────────
+  // Idle: paused during the whole sequence (countdown + inter-shot pause).
+  // State value (not just ref) so useIdleReset re-evaluates on each render.
+  const [sequenceActive, setSequenceActive] = useState(false)
   const { warned: idleWarned } = useIdleReset(onReset, {
     timeoutMs: 60_000,
     warnMs: 10_000,
-    enabled: phase !== 'counting',
+    enabled: !sequenceActive,
   })
 
-  // ── AudioContext ─────────────────────────────────────────────────────────
   function getAudioCtx(): AudioContext {
     if (!audioCtxRef.current) audioCtxRef.current = new AudioContext()
     if (audioCtxRef.current.state === 'suspended') audioCtxRef.current.resume().catch(() => {})
     return audioCtxRef.current
   }
 
-  // ── Revoke ObjectURLs helper ─────────────────────────────────────────────
-  function revokeShots(urls: string[]) {
-    urls.forEach((u) => { try { URL.revokeObjectURL(u) } catch { /* ignore */ } })
+  function cancelSequence() {
+    if (countIntervalRef.current) { clearInterval(countIntervalRef.current); countIntervalRef.current = null }
+    if (pauseTimerRef.current) { clearTimeout(pauseTimerRef.current); pauseTimerRef.current = null }
+    sequenceRunningRef.current = false
+    setSequenceActive(false)
+    setPhase('live'); phaseRef.current = 'live'
+    setCount(null)
   }
 
-  // ── startStream (via ref for safe recursion on OverconstrainedError) ─────
+  // ── startStream ──────────────────────────────────────────────────────────
+  // Uses a request counter so rapid camera switches don't race.
   const startStreamRef = useRef<(deviceId?: string | null) => Promise<void>>(async () => {})
   const startStream = useCallback((deviceId?: string | null) => startStreamRef.current(deviceId), [])
 
   useEffect(() => {
     startStreamRef.current = async (deviceId?: string | null) => {
-      // Stop any existing stream first
+      // Stop existing stream immediately
       streamRef.current?.getTracks().forEach((t) => t.stop())
       streamRef.current = null
-      setPhase('requesting')
-      phaseRef.current = 'requesting'
 
+      // Increment counter; capture the value for this request
+      streamRequestCounterRef.current += 1
+      const thisRequest = streamRequestCounterRef.current
+
+      setPhase('requesting'); phaseRef.current = 'requesting'
       try {
         const stream = await openCamera(deviceId)
+        // If a newer request came in while we were awaiting, discard this stream
+        if (thisRequest !== streamRequestCounterRef.current) {
+          stream.getTracks().forEach((t) => t.stop())
+          return
+        }
         streamRef.current = stream
-
         if (videoRef.current) videoRef.current.srcObject = stream
-
-        // Enumerate cameras now that we have permission (labels will be populated)
         const devs = await listCameras()
         setCameras(devs)
-
         const track = stream.getVideoTracks()[0]
         const usedId = track?.getSettings?.()?.deviceId ?? deviceId ?? null
         const usedLabel = devs.find((d) => d.deviceId === usedId)?.label ?? track?.label ?? 'Camera'
-
-        setActiveCamId(usedId)
-        activeCamIdRef.current = usedId
+        setActiveCamId(usedId); activeCamIdRef.current = usedId
         setActiveCamLabel(usedLabel)
         if (usedId) savePreferredCamera(usedId)
-
         const shouldMirror = loadMirror(usedId ?? '', usedLabel)
-        setMirrored(shouldMirror)
-        mirrorRef.current = shouldMirror
-
-        setPhase('live')
-        phaseRef.current = 'live'
+        setMirrored(shouldMirror); mirrorRef.current = shouldMirror
+        const rot = loadRotation(usedId ?? '')
+        setRotation(rot); rotationRef.current = rot
+        setPhase('live'); phaseRef.current = 'live'
       } catch (err: unknown) {
+        if (thisRequest !== streamRequestCounterRef.current) return
         const e = err as { name?: string; message?: string }
         if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') {
-          setPhase('denied')
-          phaseRef.current = 'denied'
+          setPhase('denied'); phaseRef.current = 'denied'
         } else if (e?.name === 'NotFoundError' || e?.name === 'DevicesNotFoundError') {
-          setPhase('unavailable')
-          phaseRef.current = 'unavailable'
+          setPhase('unavailable'); phaseRef.current = 'unavailable'
           setErrorMsg('No camera found. Make sure Iriun is running on your phone and connected via USB.')
         } else if (e?.name === 'OverconstrainedError') {
-          // Preferred device disappeared — retry without device constraint
           await startStreamRef.current(null)
         } else {
-          setPhase('unavailable')
-          phaseRef.current = 'unavailable'
+          setPhase('unavailable'); phaseRef.current = 'unavailable'
           setErrorMsg(e?.message ?? 'Could not access the camera.')
         }
       }
     }
   })
 
-  // ── Mount + devicechange ─────────────────────────────────────────────────
+  // ── Mount / devicechange ─────────────────────────────────────────────────
   useEffect(() => {
     let mounted = true
-
-    // Initial open: enumerate first, then pick best
     const initialOpen = async () => {
-      // Try to enumerate without permission first (labels may be empty)
       const devs = await listCameras()
       const best = devs.length > 0 ? pickBestCamera(devs) : null
       if (mounted) await startStreamRef.current(best)
     }
     initialOpen()
-
     const handleDeviceChange = async () => {
       if (!mounted) return
       const devs = await listCameras()
       setCameras(devs)
       const stillPresent = devs.some((d) => d.deviceId === activeCamIdRef.current)
       if (!stillPresent) {
-        showToast('Camera disconnected — switching to available camera')
-        const best = pickBestCamera(devs)
-        await startStreamRef.current(best)
+        showToast('Camera disconnected — switching')
+        await startStreamRef.current(pickBestCamera(devs))
       } else {
         showToast('Camera list updated')
       }
     }
-
     navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange)
-
     return () => {
       mounted = false
-      if (countIntervalRef.current) clearInterval(countIntervalRef.current)
+      cancelSequence()
       streamRef.current?.getTracks().forEach((t) => t.stop())
       streamRef.current = null
-      revokeShots(shotsRef.current)
-      shotsRef.current = []
+      // photos are data URLs (plain strings) — nothing to revoke
       navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange)
       audioCtxRef.current?.close().catch(() => {})
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // ── Switch camera ─────────────────────────────────────────────────────────
+  // ── Camera switch ────────────────────────────────────────────────────────
   const switchCamera = useCallback((deviceId: string) => {
     setShowCamMenu(false)
-    // Clear shots on camera switch
-    revokeShots(shotsRef.current)
-    shotsRef.current = []
-    setShots([])
+    cancelSequence()
+    shotsRef.current = []; setShots([])
     startStream(deviceId)
-  }, [startStream])
+  }, [startStream]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Mirror toggle ─────────────────────────────────────────────────────────
+  // ── Mirror toggle ────────────────────────────────────────────────────────
   const toggleMirror = useCallback(() => {
     const next = !mirrorRef.current
-    setMirrored(next)
-    mirrorRef.current = next
-    if (activeCamIdRef.current) {
-      saveMirror(activeCamIdRef.current, next)
-    }
+    setMirrored(next); mirrorRef.current = next
+    if (activeCamIdRef.current) saveMirror(activeCamIdRef.current, next)
   }, [])
 
-  // ── Toast helper ─────────────────────────────────────────────────────────
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // ── Rotation cycle ────────────────────────────────────────────────────────
+  const cycleRotation = useCallback(() => {
+    setRotation((prev) => {
+      const idx = ROTATION_VALUES.indexOf(prev)
+      const next = ROTATION_VALUES[(idx + 1) % ROTATION_VALUES.length]
+      rotationRef.current = next
+      if (activeCamIdRef.current) saveRotation(activeCamIdRef.current, next)
+      return next
+    })
+  }, [])
+
+  // ── Toast ─────────────────────────────────────────────────────────────────
   function showToast(msg: string) {
     setToast(msg)
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     toastTimerRef.current = setTimeout(() => setToast(''), 3500)
   }
 
-  // ── Capture frame as ObjectURL ────────────────────────────────────────────
-  const captureFrame = useCallback((): Promise<string | null> => {
-    return new Promise((resolve) => {
-      const video = videoRef.current
-      if (!video || video.videoWidth === 0) { resolve(null); return }
+  // ── Capture frame → data URL ──────────────────────────────────────────────
+  const captureFrame = useCallback((): string | null => {
+    const video = videoRef.current
+    if (!video || video.videoWidth === 0) return null
 
-      // Crop the frame to the aspect ratio of the photo cells in the template.
-      // Most templates are portrait cells ≈ 4:3. Use the video's own ratio so
-      // we don't letterbox, but center-crop to a 4:3 box.
-      const vw = video.videoWidth
-      const vh = video.videoHeight
-      const targetRatio = 4 / 3 // width:height of each photo cell
-      let sx = 0, sy = 0, sw = vw, sh = vh
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    const rot = rotationRef.current
+    const swap = rot === 90 || rot === 270
 
-      const videoRatio = vw / vh
-      if (videoRatio > targetRatio) {
-        // video is wider — crop sides
-        sw = Math.round(vh * targetRatio)
-        sx = Math.round((vw - sw) / 2)
-      } else {
-        // video is taller — crop top/bottom
-        sh = Math.round(vw / targetRatio)
-        sy = Math.round((vh - sh) / 2)
-      }
+    // After rotation, effective dimensions
+    const effW = swap ? vh : vw
+    const effH = swap ? vw : vh
 
-      const canvas = document.createElement('canvas')
-      canvas.width = sw
-      canvas.height = sh
-      const ctx = canvas.getContext('2d')!
-      if (mirrorRef.current) {
-        ctx.translate(sw, 0)
-        ctx.scale(-1, 1)
-      }
-      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh)
+    // Center-crop to 4:3
+    const targetRatio = 4 / 3
+    let sx = 0, sy = 0, sw = effW, sh = effH
+    const effRatio = effW / effH
+    if (effRatio > targetRatio) { sw = Math.round(effH * targetRatio); sx = Math.round((effW - sw) / 2) }
+    else { sh = Math.round(effW / targetRatio); sy = Math.round((effH - sh) / 2) }
 
-      canvas.toBlob(
-        (blob) => {
-          if (!blob) { resolve(null); return }
-          resolve(URL.createObjectURL(blob))
-        },
-        'image/jpeg',
-        0.92
-      )
-    })
+    const canvas = document.createElement('canvas')
+    canvas.width = sw
+    canvas.height = sh
+    const ctx = canvas.getContext('2d')!
+
+    ctx.save()
+    ctx.translate(sw / 2, sh / 2)
+    if (mirrorRef.current) ctx.scale(-1, 1)
+    if (rot !== 0) ctx.rotate((rot * Math.PI) / 180)
+
+    // Draw source: when rotated 90/270, map natural video coords appropriately
+    if (swap) {
+      // sx/sy/sw/sh are in rotated-space; map back to video coords
+      ctx.drawImage(video, sy, sx, sh, sw, -sh / 2, -sw / 2, sh, sw)
+    } else {
+      ctx.drawImage(video, sx, sy, sw, sh, -sw / 2, -sh / 2, sw, sh)
+    }
+    ctx.restore()
+
+    // toDataURL is synchronous — no blob URL, no revocation needed
+    return canvas.toDataURL('image/jpeg', 0.92)
   }, [])
 
-  // ── Countdown → capture ───────────────────────────────────────────────────
+  // ── Countdown + auto-sequence ─────────────────────────────────────────────
   const runCountdownRef = useRef<(currentShots: string[]) => void>(() => {})
   const runCountdown = useCallback((s: string[]) => runCountdownRef.current(s), [])
 
   useEffect(() => {
     runCountdownRef.current = (currentShots: string[]) => {
       if (phaseRef.current !== 'live') return
-
-      setPhase('counting')
-      phaseRef.current = 'counting'
-      let n = 3
-      setCount(n)
+      sequenceRunningRef.current = true
+      setSequenceActive(true)
+      setPhase('counting'); phaseRef.current = 'counting'
+      let n = 3; setCount(n)
       beep(getAudioCtx(), 660, 150, 0.2)
 
       countIntervalRef.current = setInterval(() => {
         n -= 1
         if (n > 0) {
-          setCount(n)
-          beep(getAudioCtx(), 660, 150, 0.2)
+          setCount(n); beep(getAudioCtx(), 660, 150, 0.2)
         } else {
-          if (countIntervalRef.current) clearInterval(countIntervalRef.current)
+          if (countIntervalRef.current) { clearInterval(countIntervalRef.current); countIntervalRef.current = null }
           setCount(null)
 
-          captureFrame().then((url) => {
-            shutterBeep(getAudioCtx())
-            setPhase('live')
-            phaseRef.current = 'live'
+          // Synchronous capture — no async, no hanging
+          const url = captureFrame()
+          shutterBeep(getAudioCtx())
+          setPhase('live'); phaseRef.current = 'live'
 
-            if (url) {
-              const next = [...currentShots, url]
-              setShots(next)
-              shotsRef.current = next
+          if (url) {
+            const next = [...currentShots, url]
+            setShots(next); shotsRef.current = next
 
-              if (next.length >= template.shots) {
-                setTimeout(() => onDoneRef.current(next), 400)
-              } else if (autoModeRef.current) {
-                setTimeout(() => runCountdownRef.current(next), 1500)
-              }
+            if (next.length >= template.shots) {
+              pauseTimerRef.current = setTimeout(() => {
+                sequenceRunningRef.current = false
+                setSequenceActive(false)
+                onDoneRef.current(next)
+              }, 600)
+            } else if (autoModeRef.current) {
+              pauseTimerRef.current = setTimeout(() => {
+                pauseTimerRef.current = null
+                runCountdownRef.current(next)
+              }, 1200)
+            } else {
+              sequenceRunningRef.current = false
+              setSequenceActive(false)
             }
-          })
+          } else {
+            sequenceRunningRef.current = false
+            setSequenceActive(false)
+          }
         }
       }, 900)
     }
-  }) // always-fresh closure
+  }) // always-fresh
 
   const handleStartCapture = useCallback(() => {
     runCountdown(shotsRef.current)
   }, [runCountdown])
 
-  // ── Retake Last ───────────────────────────────────────────────────────────
   const retakeLast = useCallback(() => {
     if (phaseRef.current !== 'live') return
     setShots((prev) => {
       if (prev.length === 0) return prev
-      URL.revokeObjectURL(prev[prev.length - 1])
+      // data URLs — just drop the reference
       const next = prev.slice(0, -1)
-      shotsRef.current = next
-      return next
+      shotsRef.current = next; return next
     })
   }, [])
 
-  // ── Retake All ────────────────────────────────────────────────────────────
   const retakeAll = useCallback(() => {
     if (phaseRef.current !== 'live') return
-    revokeShots(shotsRef.current)
-    shotsRef.current = []
-    setShots([])
+    shotsRef.current = []; setShots([])
+  }, [])
+
+  const toggleAutoMode = useCallback(() => {
+    setAutoMode((prev) => {
+      const next = !prev; autoModeRef.current = next; saveAutoMode(next); return next
+    })
   }, [])
 
   const isCapturing = phase === 'counting'
   const sequenceDone = shots.length >= template.shots
 
-  return (
-    <div className="min-h-screen bg-[#050a08] text-[#f5efe3] flex flex-col relative">
+  // CSS transform for the live video
+  const videoTransform = [
+    rotation !== 0 ? `rotate(${rotation}deg)` : '',
+    mirrored ? 'scaleX(-1)' : '',
+  ].filter(Boolean).join(' ') || 'none'
 
-      {/* ── Idle "Still there?" overlay ───────────────────────────────────── */}
+  // When rotated 90/270, we need to swap the video width/height so it fits the container
+  const isSwapped = rotation === 90 || rotation === 270
+
+  return (
+    <div className="h-screen [height:100dvh] bg-[#050a08] text-[#f5efe3] flex flex-col overflow-hidden relative">
+
+      {/* ── Idle overlay ──────────────────────────────────────────────────── */}
       {idleWarned && (
         <div className="absolute inset-0 z-50 bg-black/80 flex flex-col items-center justify-center gap-6">
           <p className="text-3xl font-serif text-marigold-300 animate-idle-pulse">Still there?</p>
           <p className="text-[#c9c0ab] text-sm">Session will reset in a few seconds…</p>
-          <button
-            onClick={() => {/* touching dismisses via the idle reset timer */}}
-            className="bg-marigold-500 text-[#2a1505] font-semibold px-10 py-4 rounded-full text-lg"
-          >
+          <button className="bg-marigold-500 text-[#2a1505] font-semibold px-10 py-4 rounded-full text-lg">
             Yes, I'm here!
           </button>
         </div>
       )}
 
       {/* ── Top bar ────────────────────────────────────────────────────────── */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+      <div className="shrink-0 flex items-center justify-between px-4 py-2 border-b border-white/10">
         <button
           onClick={onBack}
           className="flex items-center gap-2 text-sm text-[#c9c0ab] hover:text-marigold-300 min-h-[44px] px-2"
@@ -393,162 +441,184 @@ export default function CameraCapture({
         </span>
       </div>
 
-      {/* ── Camera picker ──────────────────────────────────────────────────── */}
-      {cameras.length > 0 && (
-        <div className="relative self-center mt-2 z-20">
-          <button
-            onClick={() => setShowCamMenu((v) => !v)}
-            className="flex items-center gap-2 text-xs bg-white/5 border border-white/15 rounded-full px-4 py-2 hover:border-marigold-400/50 transition-colors min-h-[36px]"
-          >
-            <Camera size={12} className="text-marigold-400 shrink-0" />
-            <span className="max-w-[200px] truncate">{activeCamLabel || 'Select Camera'}</span>
-            <ChevronDown size={12} />
-          </button>
-          {showCamMenu && (
-            <div className="absolute top-full mt-1 left-1/2 -translate-x-1/2 bg-[#0e1a16] border border-white/15 rounded-xl shadow-2xl py-1 min-w-[240px]">
-              {cameras.map((cam) => (
-                <button
-                  key={cam.deviceId}
-                  onClick={() => switchCamera(cam.deviceId)}
-                  className={`w-full text-left px-4 py-3 text-xs hover:bg-white/5 transition-colors ${
-                    cam.deviceId === activeCamId ? 'text-marigold-300' : 'text-[#c9c0ab]'
-                  }`}
-                >
-                  {/iriun/i.test(cam.label) && (
-                    <Wifi size={11} className="inline mr-1.5 text-marigold-400" />
-                  )}
-                  {cam.label}
-                </button>
-              ))}
+      {/* ── Camera picker + toast ────────────────────────────────────────── */}
+      {(cameras.length > 0 || toast) && (
+        <div className="shrink-0 flex flex-col items-center gap-1 pt-1">
+          {cameras.length > 0 && (
+            <div className="relative z-20">
+              <button
+                onClick={() => setShowCamMenu((v) => !v)}
+                className="flex items-center gap-2 text-xs bg-white/5 border border-white/15 rounded-full px-3 py-1.5 hover:border-marigold-400/50 transition-colors"
+              >
+                <Camera size={11} className="text-marigold-400 shrink-0" />
+                <span className="max-w-[180px] truncate">{activeCamLabel || 'Select Camera'}</span>
+                <ChevronDown size={11} />
+              </button>
+              {showCamMenu && (
+                <div className="absolute top-full mt-1 left-1/2 -translate-x-1/2 bg-[#0e1a16] border border-white/15 rounded-xl shadow-2xl py-1 min-w-[220px]">
+                  {cameras.map((cam) => (
+                    <button
+                      key={cam.deviceId}
+                      onClick={() => switchCamera(cam.deviceId)}
+                      className={`w-full text-left px-4 py-2.5 text-xs hover:bg-white/5 transition-colors ${
+                        cam.deviceId === activeCamId ? 'text-marigold-300' : 'text-[#c9c0ab]'
+                      }`}
+                    >
+                      {/iriun/i.test(cam.label) && <Wifi size={11} className="inline mr-1.5 text-marigold-400" />}
+                      {cam.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {toast && (
+            <div className="text-xs bg-[#1a2f28] border border-marigold-400/30 text-marigold-300 px-3 py-1 rounded-full">
+              {toast}
             </div>
           )}
         </div>
       )}
 
-      {/* ── Toast ──────────────────────────────────────────────────────────── */}
-      {toast && (
-        <div className="self-center mt-1 text-xs bg-[#1a2f28] border border-marigold-400/30 text-marigold-300 px-4 py-1.5 rounded-full">
-          {toast}
-        </div>
-      )}
-
-      {/* ── Main: video + strip preview ────────────────────────────────────── */}
-      <div className="flex-1 grid lg:grid-cols-[1fr_260px] min-h-0">
-        {/* Video pane */}
-        <div className="relative bg-black flex items-center justify-center overflow-hidden">
+      {/* ── Main: video + strip ──────────────────────────────────────────────── */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Viewfinder */}
+        <div className="flex-1 min-w-0 relative bg-black flex items-center justify-center overflow-hidden">
           {phase === 'requesting' && (
             <p className="text-[#c9c0ab] animate-pulse text-sm">Requesting camera access…</p>
           )}
           {(phase === 'denied' || phase === 'unavailable') && (
-            <div className="text-center px-8 max-w-md">
-              <p className="text-lg font-semibold mb-3">
+            <div className="text-center px-6 max-w-sm">
+              <p className="text-base font-semibold mb-2">
                 {phase === 'denied' ? 'Camera permission denied' : 'Camera unavailable'}
               </p>
-              <p className="text-sm text-[#b7ae98] leading-relaxed mb-4">
+              <p className="text-sm text-[#b7ae98] mb-3">
                 {phase === 'denied'
-                  ? 'Allow camera access in Chrome → Settings → Privacy → Camera, then reload.'
+                  ? 'Allow camera in Chrome → Settings → Privacy → Camera, then reload.'
                   : errorMsg}
               </p>
               {phase === 'unavailable' && (
-                <div className="text-xs text-[#9c927b] bg-white/5 rounded-xl p-4 mb-4 text-left leading-relaxed">
+                <div className="text-xs text-[#9c927b] bg-white/5 rounded-xl p-3 mb-3 text-left leading-relaxed">
                   <strong className="text-marigold-400 block mb-1">Iriun Webcam setup:</strong>
-                  1. Install Iriun app on Android phone<br />
-                  2. Connect phone via USB (use File Transfer / MTP mode)<br />
-                  3. Open Iriun on the phone — it should show "Connected"<br />
-                  4. In Chrome: allow the Iriun Webcam when prompted<br />
-                  5. Tap Retry below
+                  1. Check the USB cable — reconnect if needed<br />
+                  2. Open the Iriun app on the phone — wait for "Connected"<br />
+                  3. Allow camera access when Chrome prompts<br />
+                  4. Tap Try Again below
+                </div>
+              )}
+              {phase === 'denied' && (
+                <div className="text-xs text-[#9c927b] bg-white/5 rounded-xl p-3 mb-3 text-left leading-relaxed">
+                  <strong className="text-marigold-400 block mb-1">To fix:</strong>
+                  1. Check the USB cable and reconnect if needed<br />
+                  2. Open the Iriun app on the phone<br />
+                  3. Allow camera access in Chrome settings<br />
+                  4. Tap Try Again below
                 </div>
               )}
               <button
                 onClick={() => startStream(null)}
-                className="mt-1 text-sm bg-[#c23b4a] text-white px-6 py-3 rounded-full hover:bg-[#a9313f] min-h-[48px]"
+                className="text-sm bg-[#c23b4a] text-white px-5 py-2.5 rounded-full hover:bg-[#a9313f] min-h-[44px]"
               >
                 Try Again
               </button>
             </div>
           )}
 
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            className={`w-full h-full object-cover ${mirrored ? '-scale-x-100' : ''} ${
-              phase === 'live' || phase === 'counting' ? 'block' : 'hidden'
-            }`}
-          />
+          {/* Video — contained inside the flex box; rotation handled via CSS */}
+          <div
+            className={`relative overflow-hidden ${phase === 'live' || phase === 'counting' ? '' : 'hidden'}`}
+            style={{
+              // When rotated 90/270 we swap width/height so the container shrinks correctly
+              width: isSwapped ? 'min(calc(100% * 9/16), 100vh)' : '100%',
+              height: isSwapped ? 'min(calc(100vh * 9/16), 100%)' : '100%',
+              maxWidth: '100%',
+              maxHeight: '100%',
+            }}
+          >
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{ transform: videoTransform, transformOrigin: 'center center' }}
+              className="w-full h-full object-cover"
+            />
+          </div>
 
           {/* Countdown overlay */}
           {isCapturing && count !== null && (
             <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
-              <span key={count} className="text-[10rem] font-serif font-bold text-marigold-300 drop-shadow-lg animate-count-flash leading-none">
+              <span key={count} className="text-[8rem] font-serif font-bold text-marigold-300 drop-shadow-lg animate-count-flash leading-none">
                 {count}
               </span>
             </div>
           )}
-          {/* Flash at capture moment */}
           {isCapturing && count === null && (
             <div className="absolute inset-0 bg-white/50 pointer-events-none" />
           )}
         </div>
 
-        {/* Shot strip sidebar */}
-        <div className="bg-[#0a1510] border-l border-white/10 p-3 flex flex-col gap-2 overflow-y-auto">
-          <p className="text-[10px] uppercase tracking-widest text-[#9c927b] mb-1">Session Strip</p>
+        {/* Session strip sidebar */}
+        <div className="shrink-0 w-[88px] bg-[#0a1510] border-l border-white/10 p-2 flex flex-col gap-1.5 overflow-y-auto">
+          <p className="text-[9px] uppercase tracking-widest text-[#9c927b] mb-0.5 text-center">Strip</p>
           {Array.from({ length: template.shots }).map((_, i) => (
             <div
               key={i}
-              className="aspect-[4/3] rounded bg-[#15241f] border border-white/10 overflow-hidden flex items-center justify-center"
+              className="w-full aspect-[4/3] rounded bg-[#15241f] border border-white/10 overflow-hidden flex items-center justify-center"
             >
               {shots[i] ? (
-                <img
-                  src={shots[i]}
-                  className={`w-full h-full object-cover ${mirrored ? '-scale-x-100' : ''}`}
-                  alt={`Shot ${i + 1}`}
-                />
+                <img src={shots[i]} className="w-full h-full object-cover" alt={`Shot ${i + 1}`} />
               ) : (
-                <span className="text-[10px] text-[#5c5648]">Shot {i + 1}</span>
+                <span className="text-[9px] text-[#5c5648]">{i + 1}</span>
               )}
             </div>
           ))}
         </div>
       </div>
 
-      {/* ── Bottom bar ─────────────────────────────────────────────────────── */}
-      <div className="border-t border-white/10 px-4 py-3 flex flex-wrap items-center justify-center gap-2">
-        {/* Auto-sequence toggle */}
+      {/* ── Bottom control bar ──────────────────────────────────────────────── */}
+      <div className="shrink-0 border-t border-white/10 px-3 py-2 flex flex-wrap items-center justify-center gap-1.5">
+        {/* Auto */}
         <button
-          onClick={() => setAutoMode((v) => !v)}
+          onClick={toggleAutoMode}
           disabled={isCapturing}
-          className={`flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg text-xs border transition-colors ${
-            autoMode
-              ? 'border-marigold-400 bg-marigold-400/10 text-marigold-300'
-              : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
+          title="Auto-Sequence: all shots fire automatically"
+          className={`flex items-center gap-1 px-2.5 min-h-[44px] rounded-lg text-xs border transition-colors ${
+            autoMode ? 'border-marigold-400 bg-marigold-400/10 text-marigold-300' : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
           }`}
-          title="Auto-Sequence: fires all shots automatically"
         >
           <Zap size={13} /> Auto
         </button>
 
-        {/* Mirror toggle */}
+        {/* Mirror */}
         <button
           onClick={toggleMirror}
           disabled={isCapturing}
-          className={`flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg text-xs border transition-colors ${
-            mirrored
-              ? 'border-marigold-400 bg-marigold-400/10 text-marigold-300'
-              : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
-          }`}
           title="Toggle mirror"
+          className={`flex items-center gap-1 px-2.5 min-h-[44px] rounded-lg text-xs border transition-colors ${
+            mirrored ? 'border-marigold-400 bg-marigold-400/10 text-marigold-300' : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
+          }`}
         >
           <FlipHorizontal size={13} /> Mirror
+        </button>
+
+        {/* Rotate */}
+        <button
+          onClick={cycleRotation}
+          disabled={isCapturing}
+          title={`Rotate (${rotation}°)`}
+          className={`flex items-center gap-1 px-2.5 min-h-[44px] rounded-lg text-xs border transition-colors ${
+            rotation !== 0 ? 'border-marigold-400 bg-marigold-400/10 text-marigold-300' : 'border-white/15 text-[#9c927b] hover:border-marigold-400/30'
+          }`}
+        >
+          <RotateCw size={13} /> {rotation !== 0 ? `${rotation}°` : 'Rotate'}
         </button>
 
         {/* Retake Last */}
         <button
           onClick={retakeLast}
           disabled={shots.length === 0 || isCapturing}
-          className="flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg border border-white/15 text-xs text-[#c9c0ab] disabled:opacity-30 hover:border-marigold-400/40"
+          className="flex items-center gap-1 px-2.5 min-h-[44px] rounded-lg border border-white/15 text-xs text-[#c9c0ab] disabled:opacity-30 hover:border-marigold-400/40"
         >
           <RotateCcw size={13} /> Last
         </button>
@@ -557,22 +627,20 @@ export default function CameraCapture({
         <button
           onClick={retakeAll}
           disabled={shots.length === 0 || isCapturing}
-          className="flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg border border-white/15 text-xs text-[#c9c0ab] disabled:opacity-30 hover:border-red-400/40"
+          className="flex items-center gap-1 px-2.5 min-h-[44px] rounded-lg border border-white/15 text-xs text-[#c9c0ab] disabled:opacity-30 hover:border-red-400/40"
         >
           <Trash2 size={13} /> All
         </button>
 
-        {/* Main capture button */}
+        {/* Start Capture */}
         <button
           onClick={handleStartCapture}
           disabled={isCapturing || sequenceDone}
-          className="flex items-center gap-2 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-semibold px-8 min-h-[56px] rounded-full hover:bg-[#a9313f] transition-colors text-sm"
+          className="flex items-center gap-2 bg-[#c23b4a] disabled:bg-white/10 disabled:text-white/30 text-white font-semibold px-6 min-h-[56px] rounded-full hover:bg-[#a9313f] transition-colors text-sm"
         >
-          <Camera size={18} />
-          {shots.length === 0
-            ? 'Start Capture'
-            : isCapturing
-            ? `${count ?? '📸'}…`
+          <Camera size={16} />
+          {shots.length === 0 ? 'Start Capture'
+            : isCapturing ? `${count ?? '📸'}…`
             : `Shot ${shots.length + 1} / ${template.shots}`}
         </button>
       </div>
