@@ -13,8 +13,8 @@
  */
 
 import type { TemplateDef } from '../config/templates'
+import { TEMPLATES } from '../config/templates'
 import type { FilterName } from '../types'
-import { BRAND } from '../config/brand'
 
 // ── Caches ──────────────────────────────────────────────────────────────────
 
@@ -39,37 +39,22 @@ export function clearImageCache() {
  * preflight (for blob:) or is simply ignored (for data:) but can cause
  * failures in some browsers.
  */
-function loadImage(src: string, timeoutMs = 15_000): Promise<HTMLImageElement> {
+function loadImage(src: string): Promise<HTMLImageElement> {
   const cached = imgCache.get(src)
-  if (cached) return Promise.resolve(cached)
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const img = new Image()
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    return Promise.resolve(cached)
+  }
 
-    // Only set crossOrigin for remote URLs; data: and blob: are same-origin
-    if (src.startsWith('http://') || src.startsWith('https://')) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    if (/^https?:\/\//i.test(src)) {
       img.crossOrigin = 'anonymous'
     }
-
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; reject(new Error(`Image load timed out: ${src.slice(0, 60)}`)) }
-    }, timeoutMs)
-
     img.onload = () => {
-      if (!settled) {
-        settled = true
-        clearTimeout(timer)
-        imgCache.set(src, img)
-        resolve(img)
-      }
+      imgCache.set(src, img)
+      resolve(img)
     }
-    img.onerror = () => {
-      if (!settled) {
-        settled = true
-        clearTimeout(timer)
-        reject(new Error(`Failed to load image: ${src.slice(0, 60)}`))
-      }
-    }
+    img.onerror = () => reject(new Error(`Failed to load image: ${src.slice(0, 40)}…`))
     img.src = src
   })
 }
@@ -77,47 +62,29 @@ function loadImage(src: string, timeoutMs = 15_000): Promise<HTMLImageElement> {
 function loadLogo(): Promise<HTMLImageElement | null> {
   if (logoCache) return Promise.resolve(logoCache)
   if (logoLoadPromise) return logoLoadPromise
+
   logoLoadPromise = new Promise((resolve) => {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
     img.onload = () => {
       logoCache = img
       resolve(img)
     }
-    img.onerror = () => resolve(null) // logo optional
-    img.src = BRAND.logoPath
+    img.onerror = () => {
+      // Missing logo is non-fatal: compose without it
+      resolve(null)
+    }
+    img.src = '/logo.svg'
   })
+
   return logoLoadPromise
 }
 
-// ── Font loading ─────────────────────────────────────────────────────────────
-
-let fontsReady = false
-let fontsReadyPromise: Promise<void> | null = null
-
-async function ensureFontsLoaded(sizePx: number): Promise<void> {
-  if (fontsReady) return
-  if (!fontsReadyPromise) {
-    fontsReadyPromise = (async () => {
-      await document.fonts.ready
-      // Explicitly load the faces we draw on canvas
-      await Promise.all([
-        document.fonts.load(`${sizePx}px "Caveat"`),
-        document.fonts.load(`${Math.round(sizePx * 0.49)}px "Inter"`),
-        document.fonts.load(`${sizePx}px "Playfair Display"`),
-      ])
-      fontsReady = true
-    })()
-  }
-  return fontsReadyPromise
-}
-
-// ── Filter application ───────────────────────────────────────────────────────
+// ── Filters ──────────────────────────────────────────────────────────────────
 
 function applyFilterToCtx(ctx: CanvasRenderingContext2D, filter: FilterName) {
   switch (filter) {
     case 'B&W':
-      ctx.filter = 'grayscale(1) contrast(1.05)'
+      ctx.filter = 'grayscale(1) contrast(1.15) brightness(1.02)'
       break
     case 'Retro':
       ctx.filter = 'sepia(0.35) saturate(1.3) contrast(1.05) hue-rotate(-8deg)'
@@ -131,26 +98,63 @@ function applyFilterToCtx(ctx: CanvasRenderingContext2D, filter: FilterName) {
     case 'Vintage':
       ctx.filter = 'sepia(0.45) contrast(0.92) brightness(0.98) saturate(0.85)'
       break
+    case 'Normal':
     default:
       ctx.filter = 'none'
+      break
   }
 }
 
-// ── Cover-fit draw ───────────────────────────────────────────────────────────
+// ── Font readiness ────────────────────────────────────────────────────────────
 
+let fontsReady = false
+
+async function ensureFontsLoaded(sizePx: number): Promise<void> {
+  if (fontsReady) return
+  try {
+    if ('fonts' in document) {
+      await document.fonts.ready
+      // Explicitly load the faces we draw on canvas
+      await Promise.all([
+        document.fonts.load(`${sizePx}px "Caveat"`),
+        document.fonts.load(`${sizePx}px "Playfair Display"`),
+      ])
+      fontsReady = true
+    }
+  } catch {
+    // Non-fatal: canvas will use whatever font is currently available
+  }
+}
+
+// ── Cover-fit drawing helper ─────────────────────────────────────────────────
+
+/**
+ * Draw an image cover-fit inside [x, y, w, h] on ctx.
+ *
+ * Computes source crop centered in the image, then draws to target rect.
+ * Avoids any stretch distortion regardless of aspect ratio mismatch.
+ */
 function drawCover(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
-  x: number, y: number, w: number, h: number
+  x: number,
+  y: number,
+  w: number,
+  h: number
 ) {
   const imgRatio = img.naturalWidth / img.naturalHeight
   const boxRatio = w / h
-  let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight
+  let sx: number, sy: number, sw: number, sh: number
+
   if (imgRatio > boxRatio) {
     sw = img.naturalHeight * boxRatio
+    sh = img.naturalHeight
     sx = (img.naturalWidth - sw) / 2
+    sy = 0
   } else {
+    sw = img.naturalWidth
     sh = img.naturalWidth / boxRatio
+    sx = 0
     sy = (img.naturalHeight - sh) / 2
   }
   ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h)
@@ -158,7 +162,44 @@ function drawCover(
 
 // ── Cell layout ───────────────────────────────────────────────────────────────
 
-interface Cell { x: number; y: number; w: number; h: number; rot?: number }
+interface Cell {
+  x: number
+  y: number
+  w: number
+  h: number
+  rot?: number
+  photoIndex?: number
+}
+
+/**
+ * 6-photo 2×3 grid layout constants (at full 1200×1800 resolution).
+ *
+ * Exported so CameraCapture can use the same aspect ratio for capture crop.
+ */
+export const GRID6_MARGIN_FRAC  = 0.05   // fraction of W
+export const GRID6_GAP_FRAC     = 0.03   // fraction of W
+export const GRID6_FOOTER_FRAC  = 0.09   // fraction of H
+/** Cell aspect ratio (width/height) for the 2×3 grid */
+export const GRID6_CELL_RATIO   = 522 / 502  // ≈ 1.0398
+
+/**
+ * Dual Strip (3-Shots) layout constants (at full 1200×1800 portrait resolution).
+ *
+ *   topBand   = H * 0.07  = 126 (logo reserve band)
+ *   margin    = W * 0.05  = 60  (outer left/right margin)
+ *   stripGap  = W * 0.04  = 48  (gap between strips)
+ *   rowGap    = H * 0.02  = 36  (gap between rows inside strip)
+ *   footer    = H * 0.13  = 234 (caption band at bottom)
+ *   cellW     = (1200 - 120 - 48) / 2 = 516
+ *   cellH     = (1800 - 126 - 234 - 72) / 3 = 456
+ */
+export const DUAL3_TOP_BAND_FRAC  = 0.07  // fraction of H
+export const DUAL3_MARGIN_FRAC    = 0.05  // fraction of W
+export const DUAL3_STRIP_GAP_FRAC = 0.04  // fraction of W
+export const DUAL3_ROW_GAP_FRAC   = 0.02  // fraction of H
+export const DUAL3_FOOTER_FRAC    = 0.13  // fraction of H
+/** Cell aspect ratio (width/height) for dual strip: 516/456 = 43/38 ≈ 1.1316 */
+export const DUAL3_CELL_RATIO     = 516 / 456
 
 function getCells(template: TemplateDef, W: number, H: number): Cell[] {
   const { layout, shots } = template
@@ -166,9 +207,22 @@ function getCells(template: TemplateDef, W: number, H: number): Cell[] {
   const cells: Cell[] = []
 
   if (layout === 'vertical-strip') {
-    const gap = W * 0.025; const footer = H * 0.09
-    const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let i = 0; i < shots; i++) cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
+    // ── 6-photo 2×3 grid ─────────────────────────────────────────────────────
+    const margin  = W * GRID6_MARGIN_FRAC
+    const gap     = W * GRID6_GAP_FRAC
+    const footer  = H * GRID6_FOOTER_FRAC
+    const cellW   = (W - margin * 2 - gap) / 2
+    const cellH   = (H - footer - margin - gap * 2) / 3
+    for (let row = 0; row < 3; row++) {
+      for (let col = 0; col < 2; col++) {
+        cells.push({
+          x: margin + col * (cellW + gap),
+          y: margin + row * (cellH + gap),
+          w: cellW,
+          h: cellH,
+        })
+      }
+    }
   } else if (layout === 'strip-3') {
     const gap = W * 0.03; const footer = H * 0.12
     const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
@@ -183,11 +237,27 @@ function getCells(template: TemplateDef, W: number, H: number): Cell[] {
     const cellW = W - pad * 2; const cellH = (H - footer - pad - gap * (shots - 1)) / shots
     for (let i = 0; i < shots; i++) cells.push({ x: pad, y: pad + i * (cellH + gap), w: cellW, h: cellH })
   } else if (layout === 'dual-strip-3') {
-    const stripW = (W - pad * 3) / 2; const gap = H * 0.03; const footer = H * 0.1
-    const cellH = (H - footer - pad - gap * (shots - 1)) / shots
-    for (let col = 0; col < 2; col++)
-      for (let i = 0; i < shots; i++)
-        cells.push({ x: pad + col * (stripW + pad), y: pad + i * (cellH + gap), w: stripW, h: cellH })
+    // ── Dual Strip (3-Shots) ──────────────────────────────────────────────────
+    // 2 vertical strips side by side: left strip [0,1,2], right strip [0,1,2]
+    const topBand  = H * DUAL3_TOP_BAND_FRAC
+    const footer   = H * DUAL3_FOOTER_FRAC
+    const margin   = W * DUAL3_MARGIN_FRAC
+    const stripGap = W * DUAL3_STRIP_GAP_FRAC
+    const rowGap   = H * DUAL3_ROW_GAP_FRAC
+    const cellW    = (W - margin * 2 - stripGap) / 2
+    const cellH    = (H - topBand - footer - rowGap * 2) / 3
+
+    for (let col = 0; col < 2; col++) {
+      for (let row = 0; row < 3; row++) {
+        cells.push({
+          x: margin + col * (cellW + stripGap),
+          y: topBand + row * (cellH + rowGap),
+          w: cellW,
+          h: cellH,
+          photoIndex: row,
+        })
+      }
+    }
   } else if (layout === 'grid-4') {
     const gap = W * 0.03; const footer = H * 0.08
     const cellW = (W - pad * 2 - gap) / 2; const cellH = (H - footer - pad * 2 - gap) / 2
@@ -205,6 +275,50 @@ function getCells(template: TemplateDef, W: number, H: number): Cell[] {
 
   return cells
 }
+
+// ── Dev validation check ──────────────────────────────────────────────────────
+
+function assertTemplateCells(): void {
+  if (!import.meta.env.DEV) return
+
+  for (const t of TEMPLATES) {
+    const W = t.width
+    const H = t.height
+    const cells = getCells(t, W, H)
+    const seenIndices = new Set<number>()
+
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i]
+      const photoIdx = c.photoIndex ?? i
+      seenIndices.add(photoIdx)
+
+      if (c.x < -0.5 || c.y < -0.5 || c.x + c.w > W + 0.5 || c.y + c.h > H + 0.5) {
+        console.error(`[assertTemplateCells] Template "${t.id}" cell ${i} out of bounds:`, c, { W, H })
+      }
+      if (photoIdx >= t.shots) {
+        console.error(`[assertTemplateCells] Template "${t.id}" cell ${i} photoIndex ${photoIdx} >= shots ${t.shots}`)
+      }
+
+      for (let j = i + 1; j < cells.length; j++) {
+        const c2 = cells[j]
+        if (!c.rot && !c2.rot) {
+          const overlapX = Math.max(0, Math.min(c.x + c.w, c2.x + c2.w) - Math.max(c.x, c2.x))
+          const overlapY = Math.max(0, Math.min(c.y + c.h, c2.y + c2.h) - Math.max(c.y, c2.y))
+          if (overlapX > 0.5 && overlapY > 0.5) {
+            console.error(`[assertTemplateCells] Template "${t.id}" cells ${i} and ${j} overlap!`)
+          }
+        }
+      }
+    }
+
+    for (let s = 0; s < t.shots; s++) {
+      if (!seenIndices.has(s)) {
+        console.error(`[assertTemplateCells] Template "${t.id}" photoIndex ${s} is never drawn!`)
+      }
+    }
+  }
+}
+assertTemplateCells()
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -229,8 +343,9 @@ export async function composeStrip(opts: {
     loadLogo(),
   ])
 
-  // Ensure canvas fonts are ready before drawing text
-  const captionSizePx = Math.round(W * 0.045)
+  // Caption size: ~25% larger than old value (W*0.045 → W*0.056), vertically
+  // centred in the footer band. measureText fallback keeps long captions on one line.
+  const captionSizePx = Math.round(W * 0.056)
   await ensureFontsLoaded(captionSizePx)
 
   const canvas = document.createElement('canvas')
@@ -244,9 +359,27 @@ export async function composeStrip(opts: {
 
   const cells = getCells(template, W, H)
 
+  // Draw subtle dashed cut line between strips for dual strip
+  if (template.layout === 'dual-strip-3') {
+    const topBand = H * DUAL3_TOP_BAND_FRAC
+    const footer = H * DUAL3_FOOTER_FRAC
+    const photoBottomY = H - footer
+    ctx.save()
+    ctx.strokeStyle = '#d4c7b0'
+    ctx.lineWidth = Math.max(1, Math.round(W * 0.0015))
+    ctx.setLineDash([Math.round(W * 0.008), Math.round(W * 0.008)])
+    ctx.beginPath()
+    ctx.moveTo(W / 2, topBand)
+    ctx.lineTo(W / 2, photoBottomY)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // Draw all cells using cell.photoIndex ?? i to select the image
   for (let i = 0; i < cells.length; i++) {
     const cell = cells[i]
-    const img = images[i]
+    const photoIdx = cell.photoIndex ?? i
+    const img = images[photoIdx]
     if (!img) continue
     ctx.save()
     if (cell.rot) {
@@ -266,28 +399,37 @@ export async function composeStrip(opts: {
     ctx.restore()
   }
 
-  // caption footer
+  // caption — centered in footer band, larger size, no brand text below it
   if (caption) {
+    const footerFrac = template.layout === 'dual-strip-3' ? DUAL3_FOOTER_FRAC : 0.09
+    const footerTopY = H * (1 - footerFrac)
+    const footerMidY = footerTopY + (H - footerTopY) / 2
+
+    // Clamp font size so a 40-char caption always fits within sheet width
+    const maxWidth = W * 0.9
+    let fontSize = captionSizePx
+    ctx.font = `${fontSize}px "Caveat", cursive`
+    const measured = ctx.measureText(caption).width
+    if (measured > maxWidth) {
+      fontSize = Math.max(Math.round(fontSize * (maxWidth / measured)), Math.round(W * 0.030))
+    }
+
     ctx.fillStyle = '#5b4636'
-    ctx.font = `${captionSizePx}px "Caveat", cursive`
+    ctx.font = `${fontSize}px "Caveat", cursive`
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText(caption, W / 2, H - H * 0.045)
+    ctx.fillText(caption, W / 2, footerMidY)
   }
-
-  // brand footer label
-  const brandSizePx = Math.round(W * 0.022)
-  ctx.fillStyle = '#8a7a63'
-  ctx.font = `${brandSizePx}px "Inter", sans-serif`
-  ctx.textAlign = 'center'
-  ctx.fillText(BRAND.name.toUpperCase(), W / 2, H - H * 0.018)
 
   // logo watermark — top-right
   if (logo) {
     const logoW = W * 0.16
     const logoH = logoW * (logo.naturalHeight / logo.naturalWidth)
     ctx.globalAlpha = 0.95
-    ctx.drawImage(logo, W - logoW - W * 0.035, H * 0.02, logoW, logoH)
+    const logoY = template.layout === 'dual-strip-3'
+      ? Math.max(0, (H * DUAL3_TOP_BAND_FRAC - logoH) / 2)
+      : H * 0.02
+    ctx.drawImage(logo, W - logoW - W * 0.035, logoY, logoW, logoH)
     ctx.globalAlpha = 1
   }
 

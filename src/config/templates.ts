@@ -9,14 +9,13 @@ export interface TemplateDef {
   paper: string
   category: TemplateCategory
   layout: 'vertical-strip' | 'strip-3' | 'film-4' | 'postcard-2' | 'dual-strip-3' | 'grid-4' | 'collage-3'
-  width: number  // canvas px at 300 dpi export resolution
+  width: number
   height: number
-  /** Override print paper size in inches. Defaults to PRINT.paperWidthIn × PRINT.paperHeightIn. */
   printWidthIn?: number
   printHeightIn?: number
 }
 
-/** Return the effective print dimensions (inches) for a template. */
+/** Return the configured print size in inches for a template. Defaults to 4x6 portrait. */
 export function getPrintSizeIn(t: TemplateDef): { wIn: number; hIn: number } {
   return {
     wIn: t.printWidthIn ?? PRINT.paperWidthIn,
@@ -24,17 +23,38 @@ export function getPrintSizeIn(t: TemplateDef): { wIn: number; hIn: number } {
   }
 }
 
+/**
+ * Shared aspect ratio for the 6-photo 2×3 grid template cells.
+ *
+ * Derived from the same constants used in getCells() in compose.ts:
+ *   W=1200, H=1800, margin=W*0.05=60, gap=W*0.03=36, footer=H*0.09=162
+ *   cellW = (W - margin*2 - gap) / 2  = (1200 - 120 - 36) / 2 = 522
+ *   cellH = (H - footer - margin - gap*2) / 3 = (1800 - 162 - 60 - 72) / 3 = 502
+ *   ratio = 522 / 502
+ */
+export const GRID_6_CELL_RATIO = 522 / 502   // ≈ 1.0398
+
+/**
+ * Shared aspect ratio for the Dual Strip (3-Shots) template cells.
+ *
+ * Derived from the same constants used in getCells() in compose.ts:
+ *   W=1200, H=1800, topBand=H*0.07=126, footer=H*0.13=234, margin=W*0.05=60, stripGap=W*0.04=48, rowGap=H*0.02=36
+ *   cellW = (W - margin*2 - stripGap) / 2 = (1200 - 120 - 48) / 2 = 516
+ *   cellH = (H - topBand - footer - rowGap*2) / 3 = (1800 - 126 - 234 - 72) / 3 = 456
+ *   ratio = 516 / 456 (43/38) ≈ 1.1316
+ */
+export const DUAL3_CELL_RATIO = 516 / 456   // ≈ 1.1316
+
 export const TEMPLATES: TemplateDef[] = [
   {
     id: 'vertical-6',
-    name: '6 Photo Vertical Strip',
+    name: '6 Photo Grid (2×3)',
     shots: 6,
     paper: '4×6" Photo Paper',
     category: 'Classic',
     layout: 'vertical-strip',
     width: 1200,
     height: 1800,
-    // portrait 4×6 — uses global default
   },
   {
     id: 'classic-3',
@@ -70,14 +90,11 @@ export const TEMPLATES: TemplateDef[] = [
     id: 'dual-3',
     name: 'Dual Strip (3-Shots)',
     shots: 3,
-    paper: '4×6" Photo Paper (landscape)',
+    paper: '4×6" Photo Paper',
     category: 'Modern',
     layout: 'dual-strip-3',
-    width: 1800,
-    height: 1200,
-    // landscape: swap the paper inches
-    printWidthIn: 6,
-    printHeightIn: 4,
+    width: 1200,
+    height: 1800,
   },
   {
     id: 'grid-4',

@@ -24,6 +24,7 @@ import {
   Trash2, Wifi, RotateCw,
 } from 'lucide-react'
 import type { TemplateDef } from '../config/templates'
+import { GRID6_CELL_RATIO, DUAL3_CELL_RATIO } from '../lib/compose'
 import {
   listCameras,
   openCamera,
@@ -292,8 +293,14 @@ export default function CameraCapture({
     const effW = swap ? vh : vw
     const effH = swap ? vw : vh
 
-    // Center-crop to 4:3
-    const targetRatio = 4 / 3
+    // Center-crop to the cell aspect ratio for this template.
+    // vertical-strip is 2×3 grid; dual-strip-3 is dual strip; all others use 4:3.
+    const targetRatio =
+      template.layout === 'vertical-strip'
+        ? GRID6_CELL_RATIO
+        : template.layout === 'dual-strip-3'
+        ? DUAL3_CELL_RATIO
+        : 4 / 3
     let sx = 0, sy = 0, sw = effW, sh = effH
     const effRatio = effW / effH
     if (effRatio > targetRatio) { sw = Math.round(effH * targetRatio); sx = Math.round((effW - sw) / 2) }
@@ -320,7 +327,7 @@ export default function CameraCapture({
 
     // toDataURL is synchronous — no blob URL, no revocation needed
     return canvas.toDataURL('image/jpeg', 0.92)
-  }, [])
+  }, [template.layout])
 
   // ── Countdown + auto-sequence ─────────────────────────────────────────────
   const runCountdownRef = useRef<(currentShots: string[]) => void>(() => {})

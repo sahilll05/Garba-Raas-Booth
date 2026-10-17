@@ -12,7 +12,9 @@ export default function TemplatePreview({ template }: { template: TemplateDef })
 
   switch (template.layout) {
     case 'vertical-strip':
-      gridStyle = { gridTemplateRows: `repeat(${template.shots}, 1fr)` }
+      // 6-photo 2×3 grid: 2 columns, 3 rows
+      gridStyle = { gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr 1fr' }
+      cellCount = 6
       break
     case 'strip-3':
       gridStyle = { gridTemplateRows: `repeat(${template.shots}, 1fr)` }
@@ -24,9 +26,22 @@ export default function TemplatePreview({ template }: { template: TemplateDef })
       gridStyle = { gridTemplateRows: `repeat(${template.shots}, 1fr)` }
       break
     case 'dual-strip-3':
-      gridStyle = { gridTemplateColumns: '1fr 1fr', gridTemplateRows: `repeat(${template.shots}, 1fr)`, gridAutoFlow: 'column' }
-      cellCount = template.shots * 2
-      break
+      // Dual strip (3 shots): portrait shape with 2 side-by-side columns of 3 cells and caption band below
+      return (
+        <div className="w-full h-full p-1.5 flex flex-col justify-between">
+          <div className="h-[6%] flex justify-end items-center pr-0.5">
+            <div className="w-4 h-1 rounded-full bg-teal-800/40" />
+          </div>
+          <div className="grid grid-cols-2 gap-x-1.5 gap-y-1 flex-1 py-0.5">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className={cellCls} />
+            ))}
+          </div>
+          <div className="h-[12%] flex items-center justify-center">
+            <div className="w-12 h-1 rounded-full bg-amber-900/30" />
+          </div>
+        </div>
+      )
     case 'grid-4':
       gridStyle = { gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr' }
       break
